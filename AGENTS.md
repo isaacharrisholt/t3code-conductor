@@ -18,11 +18,20 @@ thread on Conductor's REST API. Read the README first.
 
 ## Contracts
 
-`contracts/` is T3 Code's wire contracts at one release, written by `tools/dump-contracts.ts`.
-Never edit it by hand. Wire types in `internal/t3` are written from those schemas; the tests in
-`internal/gateway/gateway_test.go` validate every frame against them, so add a call there when you
+`contracts/` holds T3 Code's wire contracts for every client version the gateway supports
+(`contracts/versions`, `contracts/conformance`), written by `tools/dump-contracts.ts`. Never
+edit them by hand. Wire types in `internal/t3` are written from those schemas; the tests in
+`internal/gateway` validate every frame against every version, so add a call there when you
 serve a new method. Read field shapes from the schemas
-(`gunzip -c contracts/conformance/schemas.json.gz`) rather than guessing them.
+(`gunzip -c contracts/conformance/<version>.json.gz`) rather than guessing them.
+
+The fake Conductor (`internal/fakeconductor`) must behave as the real API does: its own prompt
+ids, Conductor's message envelope and lifecycle events, idle before a turn starts. A fake kinder
+than Conductor hid real bugs before. When Conductor surprises you, change the fake first.
+
+To see what a real client asks for, run a T3 Code checkout's web app (`vp run dev`), add the
+gateway (running against the fake) under Settings → Environments, use the app, and read the
+gateway's "unhandled method" and "no such route" log lines.
 
 ## Working here
 

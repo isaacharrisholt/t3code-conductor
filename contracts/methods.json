@@ -1,6 +1,18 @@
 {
-  "tag": "v0.1.12",
-  "commit": "ca81b7b97a1c4b91e5ac25768d0f6629f37732fd",
+  "versions": [
+    {
+      "tag": "main-667cb3b255",
+      "commit": "667cb3b25571fc3a1700f29d62453ed50acd5c7c"
+    },
+    {
+      "tag": "v0.1.12",
+      "commit": "ca81b7b97a1c4b91e5ac25768d0f6629f37732fd"
+    },
+    {
+      "tag": "v0.1.9",
+      "commit": "24e77473ecf41bc1f7142529c7911c1c1aae1d76"
+    }
+  ],
   "methods": {
     "agentFeedback.answerRequest": {
       "stream": false

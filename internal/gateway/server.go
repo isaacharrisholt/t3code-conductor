@@ -298,6 +298,21 @@ func (s *Server) rpcGroup(r *http.Request) *rpc.Group {
 				return map[string]any{"schemaVersion": 2, "snapshotSequence": hub.seq, "projects": []any{}, "threads": []any{}}, nil
 			},
 			"vcs.listRefs": hub.ListRefs,
+			// Conductor's workspaces have no local checkout: no source control to find, no task
+			// folder, and no workspace file to serve.
+			"server.discoverSourceControl": func(context.Context, json.RawMessage) (any, error) {
+				return map[string]any{"versionControlSystems": []any{}, "sourceControlProviders": []any{}}, nil
+			},
+			"workspace.taskFolder": func(context.Context, json.RawMessage) (any, error) {
+				return map[string]any{"taskFolder": nil}, nil
+			},
+			"assets.createUrl": func(_ context.Context, payload json.RawMessage) (any, error) {
+				var in struct {
+					Resource json.RawMessage `json:"resource"`
+				}
+				_ = json.Unmarshal(payload, &in)
+				return nil, rpc.Fail(map[string]any{"_tag": "AssetWorkspaceContextNotFoundError", "resource": in.Resource})
+			},
 			"cloud.getRelayClientStatus": func(context.Context, json.RawMessage) (any, error) {
 				return s.connect.tunnel.relayClientStatus(), nil
 			},
@@ -352,6 +367,14 @@ func (s *Server) rpcGroup(r *http.Request) *rpc.Group {
 						return err
 					}
 				}
+			},
+			// Conductor runs no scheduled tasks; an empty list beats a page that never loads.
+			"scheduledTasks.subscribe": func(ctx context.Context, _ json.RawMessage, emit func(...any) error) error {
+				if err := emit(map[string]any{"tasks": []any{}, "timeZone": nil}); err != nil {
+					return err
+				}
+				<-ctx.Done()
+				return nil
 			},
 			"cloud.installRelayClient": func(ctx context.Context, _ json.RawMessage, emit func(...any) error) error {
 				err := s.connect.tunnel.install(ctx, func(stage string) {

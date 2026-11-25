@@ -1,22 +1,26 @@
-// Package conformance checks values against T3 Code's wire contracts at the pinned tag, so a
-// field the gateway gets wrong fails a test instead of a client. Only tests import it.
+// Package conformance checks values against T3 Code's wire contracts for every supported
+// client version, so a field the gateway gets wrong for any of them fails a test instead of a
+// client. Only tests import it.
 package conformance
 
 import (
 	"bytes"
 	"compress/gzip"
-	_ "embed"
+	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
+	"path"
+	"strings"
 	"sync"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-//go:embed schemas.json.gz
-var schemasGz []byte
+//go:embed *.json.gz
+var files embed.FS
 
 type document struct {
 	Schema struct {
@@ -25,88 +29,162 @@ type document struct {
 	Definitions map[string]json.RawMessage `json:"definitions"`
 }
 
+type version struct {
+	tag string
+	doc document
+}
+
 var (
 	once     sync.Once
-	doc      document
+	versions []version
 	loadErr  error
 	mu       sync.Mutex
 	compiled = map[string]*jsonschema.Schema{}
 )
 
 func load() {
-	r, err := gzip.NewReader(bytes.NewReader(schemasGz))
+	entries, err := files.ReadDir(".")
 	if err != nil {
 		loadErr = err
 		return
 	}
-	raw, err := io.ReadAll(r)
-	if err != nil {
-		loadErr = err
-		return
+	for _, entry := range entries {
+		raw, err := files.ReadFile(entry.Name())
+		if err != nil {
+			loadErr = err
+			return
+		}
+		r, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			loadErr = err
+			return
+		}
+		data, err := io.ReadAll(r)
+		if err != nil {
+			loadErr = err
+			return
+		}
+		v := version{tag: strings.TrimSuffix(path.Base(entry.Name()), ".json.gz")}
+		if err := json.Unmarshal(data, &v.doc); err != nil {
+			loadErr = err
+			return
+		}
+		versions = append(versions, v)
 	}
-	loadErr = json.Unmarshal(raw, &doc)
 }
 
-// Check validates a value against one schema of the document, named as the dump script names
-// them: "rpc:<method>:success", "rpc:<method>:error", "http:<group>.<endpoint>:success" or
-// "schema:<ExportName>".
+// Check validates a value against one schema, named as the dump script names them
+// ("rpc:<method>:success", "rpc:<method>:error", "http:<group>.<endpoint>:success" or
+// "schema:<ExportName>"), in every supported T3 Code version that has it.
 func Check(key string, value any) error {
 	once.Do(load)
 	if loadErr != nil {
 		return loadErr
 	}
-	schema, err := compile(key)
-	if err != nil {
-		return err
-	}
-	// Round-trip through JSON so the value is what a client would decode.
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	instance, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
-	if err != nil {
-		return err
+	found := false
+	var failures []error
+	for _, v := range versions {
+		schema, ok, err := compile(v, key)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		found = true
+		instance, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+		if err != nil {
+			return err
+		}
+		if err := schema.Validate(instance); err != nil {
+			failures = append(failures, fmt.Errorf("T3 Code %s, %s: %w", v.tag, key, err))
+		}
 	}
-	if err := schema.Validate(instance); err != nil {
-		return fmt.Errorf("%s: %w", key, err)
+	if !found {
+		return fmt.Errorf("no supported T3 Code version has a schema named %q", key)
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
-func compile(key string) (*jsonschema.Schema, error) {
+func compile(v version, key string) (*jsonschema.Schema, bool, error) {
 	mu.Lock()
 	defer mu.Unlock()
-	if s, ok := compiled[key]; ok {
-		return s, nil
+	cacheKey := v.tag + "\x00" + key
+	if s, ok := compiled[cacheKey]; ok {
+		return s, true, nil
 	}
-	root, ok := doc.Schema.Properties[key]
+	root, ok := v.doc.Schema.Properties[key]
 	if !ok {
-		return nil, fmt.Errorf("no schema named %q", key)
+		return nil, false, nil
 	}
 	var schema map[string]any
 	if err := json.Unmarshal(root, &schema); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defs := map[string]any{}
-	for name, def := range doc.Definitions {
-		var v any
-		if err := json.Unmarshal(def, &v); err != nil {
-			return nil, err
+	for name, def := range v.doc.Definitions {
+		var d any
+		if err := json.Unmarshal(def, &d); err != nil {
+			return nil, false, err
 		}
-		defs[name] = v
+		defs[name] = d
 	}
 	schema["$defs"] = defs
 	schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+	tolerateUnknownArrayItems(schema)
 	c := jsonschema.NewCompiler()
-	resource := "mem://contracts/" + url.PathEscape(key) + ".json"
+	resource := "mem://contracts/" + url.PathEscape(v.tag) + "/" + url.PathEscape(key) + ".json"
 	if err := c.AddResource(resource, schema); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	s, err := c.Compile(resource)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	compiled[key] = s
-	return s, nil
+	compiled[cacheKey] = s
+	return s, true, nil
+}
+
+// tolerateUnknownArrayItems mirrors T3's ForwardCompatibleArray, which a JSON Schema cannot
+// express: such an array of literals drops items it does not know instead of failing. The
+// export shows its items as "one of these strings, or null", so those arrays accept any string.
+func tolerateUnknownArrayItems(node any) {
+	switch n := node.(type) {
+	case []any:
+		for _, child := range n {
+			tolerateUnknownArrayItems(child)
+		}
+	case map[string]any:
+		for _, child := range n {
+			tolerateUnknownArrayItems(child)
+		}
+		if n["type"] != "array" {
+			return
+		}
+		items, ok := n["items"].(map[string]any)
+		if !ok {
+			return
+		}
+		alternatives, ok := items["anyOf"].([]any)
+		if !ok || len(alternatives) != 2 {
+			return
+		}
+		literals, null := false, false
+		for _, alt := range alternatives {
+			a, _ := alt.(map[string]any)
+			switch {
+			case a["type"] == "null":
+				null = true
+			case a["type"] == "string" && a["enum"] != nil:
+				literals = true
+			}
+		}
+		if literals && null {
+			items["anyOf"] = append(alternatives, map[string]any{"type": "string"})
+		}
+	}
 }

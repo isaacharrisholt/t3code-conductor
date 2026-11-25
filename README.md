@@ -130,9 +130,10 @@ background work, usage sources) are refused with a message, since the gateway ha
 
 ## T3 Code versions
 
-T3 Code's clients check the server's wire contracts. `contracts/` holds them as of one T3 Code
-release (see `contracts/methods.json`), and the tests check every frame the server sends
-against them. When T3 Code changes its protocol, move the pin:
+T3 Code's clients decode the server's messages with their own copy of T3's wire contracts, so
+the server is checked against each client version it supports: today v0.1.9, v0.1.12 and
+upstream `main` (see `contracts/methods.json`). The tests check every message the server sends
+against all of them. To add a version, for example when T3 Code ships a new release:
 
 ```sh
 git clone --branch <tag> https://github.com/pingdotgg/t3code ../t3code-<tag>
@@ -141,7 +142,12 @@ node tools/dump-contracts.ts ../t3code-<tag> <tag>
 mise exec -- go test ./...
 ```
 
-Then fix what fails.
+Then fix what fails. To drop a version, delete its files in `contracts/versions` and
+`contracts/conformance`, then run the script again for any remaining version.
+
+A client newer than every version here can still call something the server has never heard
+of. A subscription it does not know stays silent rather than failing, and the server logs each
+method it does not serve, once per run.
 
 ## Development
 

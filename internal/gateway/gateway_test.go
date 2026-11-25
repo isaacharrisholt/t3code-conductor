@@ -355,10 +355,21 @@ func TestSessionStateAndConfigMatchContracts(t *testing.T) {
 		t.Fatalf("first config item = %v", config["type"])
 	}
 	// Calls a stock client makes on its own; each answer is checked against the contract.
-	for _, method := range []string{"server.getConfig", "server.refreshProviders", "server.reportClientActivity", "orchestration.getArchivedShellSnapshot"} {
+	for _, method := range []string{"server.getConfig", "server.refreshProviders", "server.reportClientActivity", "orchestration.getArchivedShellSnapshot", "server.discoverSourceControl"} {
 		if exit := c.call(method, map[string]any{}); exit["_tag"] != "Success" {
 			t.Fatalf("%s = %s", method, mustJSON(exit))
 		}
+	}
+	if exit := c.call("workspace.taskFolder", map[string]any{"worktreePath": "/x"}); exit["_tag"] != "Success" {
+		t.Fatalf("taskFolder = %s", mustJSON(exit))
+	}
+	// A workspace file has nowhere to come from; the refusal is the one T3 declares.
+	refused := c.call("assets.createUrl", map[string]any{"resource": map[string]any{"_tag": "workspace-file", "threadId": "sess-1", "path": "README.md"}})
+	if cause, _ := refused["cause"].([]any); len(cause) == 0 || cause[0].(map[string]any)["_tag"] != "Fail" {
+		t.Fatalf("createUrl = %s", mustJSON(refused))
+	}
+	if tasks := c.subscribe("scheduledTasks.subscribe", map[string]any{}).next(); mustJSON(tasks["tasks"]) != "[]" {
+		t.Fatalf("scheduled tasks = %s", mustJSON(tasks))
 	}
 	lifecycle := c.subscribe("subscribeServerLifecycle", map[string]any{})
 	if v := lifecycle.next(); v["type"] != "welcome" {
@@ -371,17 +382,22 @@ func TestUnservedMethodsAnswerWithoutBreakingTheSocket(t *testing.T) {
 	c := e.connect()
 	// An unserved stream stays open and silent, as a client's durable subscription needs.
 	silent := c.send("subscribeTerminalMetadata", map[string]any{})
+	// A newer client's subscription that no pinned version has stays silent too.
+	future := c.send("future.subscribeSomething", map[string]any{})
 	exit := c.call("projects.listDirectory", map[string]any{"cwd": "/"})
 	if exit["_tag"] != "Failure" {
 		t.Fatalf("unserved call = %v", exit)
 	}
-	select {
-	case frame := <-c.frames[silent]:
-		t.Fatalf("silent stream sent %v", frame)
-	default:
-	}
 	if exit := c.call("server.probe", map[string]any{}); exit["_tag"] != "Success" {
 		t.Fatalf("socket broke: %v", exit)
+	}
+	// Answers to the calls above arrive before the probe's, so silence here is real.
+	for _, id := range []string{silent, future} {
+		select {
+		case frame := <-c.frames[id]:
+			t.Fatalf("silent stream sent %v", frame)
+		default:
+		}
 	}
 }
 

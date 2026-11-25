@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 
 	"github.com/coder/websocket"
@@ -159,11 +160,16 @@ func (c *conn) run(ctx context.Context, m inbound) (exit any) {
 		return map[string]any{"_tag": "Success", "value": value}
 	}
 	stream, ok := c.group.Streams[m.Method]
-	if !ok && c.group.StreamMethods[m.Method] {
-		stream = silent
+	if !ok {
+		isStream, known := c.group.StreamMethods[m.Method]
+		// A client newer than every pinned contract may subscribe to something new. A silent
+		// stream is harmless; a defect would end its durable subscription for good.
+		if isStream || (!known && strings.Contains(strings.ToLower(m.Method), "subscribe")) {
+			stream = silent
+		}
+		reportUnhandled(c.group.Log, m.Method, known, stream != nil)
 	}
 	if stream == nil {
-		c.group.Log.Debug("unhandled call", "method", m.Method)
 		return die(fmt.Sprintf("Conductor does not support %s.", m.Method))
 	}
 	emit := func(values ...any) error {
@@ -190,6 +196,29 @@ func (c *conn) run(ctx context.Context, m inbound) (exit any) {
 
 // errClientGone ends a stream whose socket can no longer be written to.
 var errClientGone = errors.New("the client went away")
+
+// Each unhandled method is reported once per run, so the log shows what clients ask for that
+// the gateway lacks without repeating it on every call.
+var reported sync.Map
+
+func reportUnhandled(log *slog.Logger, method string, known, silenced bool) {
+	if _, seen := reported.LoadOrStore(method, true); seen {
+		return
+	}
+	switch {
+	case !known:
+		log.Warn("a client called a method no pinned T3 Code version has", "method", method, "answeredWith", answer(silenced))
+	default:
+		log.Info("unhandled method", "method", method, "answeredWith", answer(silenced))
+	}
+}
+
+func answer(silenced bool) string {
+	if silenced {
+		return "silent stream"
+	}
+	return "error"
+}
 
 func silent(ctx context.Context, _ json.RawMessage, _ func(...any) error) error {
 	<-ctx.Done()
