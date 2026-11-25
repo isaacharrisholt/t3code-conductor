@@ -117,13 +117,16 @@ picker needs read access to the repository.
 - Sending, queueing while a turn runs (editable and cancellable until it sends), interrupting.
 - New threads in a new or existing workspace, on any Conductor model, with effort and fast mode.
 - Settling and unsettling, renaming, read state.
+- Model favourites, hidden models and model order, kept in the state file and shared by every
+  client.
 
 ## What doesn't
 
 T3 Code greys out what this server does not back. Conductor's API has no diffs, files,
 terminals, branch pushes or approvals, so the changes panel, file browser, terminal and git
 actions stay empty. A session keeps the model it started with. Sessions cannot be deleted,
-forked, rolled back or snoozed.
+forked, rolled back or snoozed. Settings that configure T3's own server (providers, worktrees,
+background work, usage sources) are refused with a message, since the gateway has none of those.
 
 ## T3 Code versions
 

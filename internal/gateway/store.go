@@ -31,6 +31,8 @@ type storeData struct {
 	SigningKey *SigningKey `json:"signingKey,omitempty"`
 	// Set while the environment is linked to T3 Connect.
 	Connect *ConnectLink `json:"connect,omitempty"`
+	// T3 Code's settings, as clients patched them: model favourites and other preferences.
+	Settings map[string]any `json:"settings,omitempty"`
 }
 
 type SigningKey struct {
@@ -234,4 +236,28 @@ func (s *Store) UpdateConnectLink(change func(link **ConnectLink)) error {
 	defer s.mu.Unlock()
 	change(&s.data.Connect)
 	return s.saveLocked()
+}
+
+// Settings returns a copy of the stored T3 settings.
+func (s *Store) Settings() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneJSON(s.data.Settings)
+}
+
+// UpdateSettings changes the stored settings under the store's lock.
+func (s *Store) UpdateSettings(change func(current map[string]any) (map[string]any, error)) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next, err := change(cloneJSON(s.data.Settings))
+	if err != nil {
+		return nil, err
+	}
+	previous := s.data.Settings
+	s.data.Settings = next
+	if err := s.saveLocked(); err != nil {
+		s.data.Settings = previous
+		return nil, err
+	}
+	return cloneJSON(next), nil
 }

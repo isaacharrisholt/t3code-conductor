@@ -221,9 +221,41 @@ func (s *Server) config(r *http.Request) t3.ServerConfig {
 		Providers:             providers(s.hub.nowString(), problem == "", problem),
 		AvailableEditors:      []string{},
 		Observability:         t3.Observability{LogsDirectoryPath: firstNonEmpty(home, "/")},
-		Settings:              map[string]any{"providerInstances": providerInstanceSettings()},
+		Settings:              s.settings(),
 		ServerTime:            s.hub.nowString(),
 	}
+}
+
+// settings are the stored T3 settings, with the gateway's own provider instances, which clients
+// need to see enabled.
+func (s *Server) settings() map[string]any {
+	settings := s.hub.store.Settings()
+	settings["providerInstances"] = providerInstanceSettings()
+	return settings
+}
+
+func (s *Server) updateSettings(_ context.Context, payload json.RawMessage) (any, error) {
+	var in struct {
+		Patch map[string]any `json:"patch"`
+	}
+	if err := json.Unmarshal(payload, &in); err != nil {
+		return nil, err
+	}
+	_, err := s.hub.store.UpdateSettings(func(current map[string]any) (map[string]any, error) {
+		return applySettingsPatch(current, in.Patch)
+	})
+	var unsupported *unsupportedSettingError
+	if errors.As(err, &unsupported) {
+		return nil, rpc.Fail(map[string]any{
+			"_tag": "ServerSettingsError", "settingsPath": unsupported.setting, "operation": "write-managed-setting",
+			"managedSetting": unsupported.setting, "managedBy": "the Conductor gateway",
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.pushConfig()
+	return s.settings(), nil
 }
 
 // pushConfig tells config subscribers the providers' status changed. Called with the hub lock
@@ -246,6 +278,8 @@ func (s *Server) rpcGroup(r *http.Request) *rpc.Group {
 			"server.probe": func(context.Context, json.RawMessage) (any, error) {
 				return map[string]string{"serverTime": hub.nowString()}, nil
 			},
+			"server.getSettings":    func(context.Context, json.RawMessage) (any, error) { return s.settings(), nil },
+			"server.updateSettings": s.updateSettings,
 			"server.refreshProviders": func(context.Context, json.RawMessage) (any, error) {
 				return map[string]any{"providers": s.config(r).Providers}, nil
 			},
@@ -293,15 +327,23 @@ func (s *Server) rpcGroup(r *http.Request) *rpc.Group {
 					delete(s.configSubs, sub)
 					s.mu.Unlock()
 				}()
+				if err := emit(map[string]any{"version": 1, "type": "snapshot", "config": s.config(r)}); err != nil {
+					return err
+				}
 				for {
-					if err := emit(map[string]any{"version": 1, "type": "snapshot", "config": s.config(r)}); err != nil {
-						return err
-					}
 					select {
 					case <-ctx.Done():
 						return nil
 					case <-sub.notify:
 						sub.take()
+					}
+					config := s.config(r)
+					// A fresh snapshot carries the providers' status; settings have their own event.
+					if err := emit(
+						map[string]any{"version": 1, "type": "snapshot", "config": config},
+						map[string]any{"version": 1, "type": "settingsUpdated", "payload": map[string]any{"settings": config.Settings}},
+					); err != nil {
+						return err
 					}
 				}
 			},

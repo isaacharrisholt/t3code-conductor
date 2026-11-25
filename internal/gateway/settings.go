@@ -1,0 +1,249 @@
+package gateway
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"sort"
+)
+
+// Settings that change how T3 Code's own server behaves: its providers, worktrees, background
+// work and accounts. The gateway has none of that, so it refuses them rather than store a
+// setting that would do nothing. Everything else in T3's settings patch is a preference the
+// clients apply, which the gateway keeps and hands back.
+var unsupportedSettings = []string{
+	"providerInstances", "worktreesDirectory", "worktreeCleanup", "storageCleanup",
+	"backgroundActivity", "backgroundActivityProfile", "automaticGitFetchInterval", "providerHealthRefreshInterval",
+	"usageLimitSources", "usagePriceOverrides", "usageModelAliases",
+	"textGenerators", "secretProviders", "sourceControlHosts",
+	"projectAgentBrowserAccessOverrides", "projectAutoPullOverrides", "projectScriptOverrides",
+	"providers", "defaultProjectScripts", "requireConnectDeviceApproval", "enablePreviewTunnel",
+}
+
+// Patch keys that are operations on the model preferences rather than settings.
+var modelPreferenceOperations = []string{"setModelFavorites", "setModelsHidden", "setProviderModelOrder", "migrateModelPreferences"}
+
+type unsupportedSettingError struct{ setting string }
+
+func (e *unsupportedSettingError) Error() string {
+	return fmt.Sprintf("%s is not a setting this Conductor gateway can use", e.setting)
+}
+
+type modelRef struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+}
+
+type modelPreference struct {
+	HiddenModels []string `json:"hiddenModels"`
+	ModelOrder   []string `json:"modelOrder"`
+}
+
+// applySettingsPatch applies a T3 settings patch, as T3's applyServerSettingsPatch does
+// (packages/shared/src/serverSettings.ts at v0.1.12), to the settings the gateway keeps.
+func applySettingsPatch(current map[string]any, patch map[string]any) (map[string]any, error) {
+	keys := make([]string, 0, len(patch))
+	for k := range patch {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if slices.Contains(unsupportedSettings, k) {
+			return nil, &unsupportedSettingError{k}
+		}
+	}
+
+	var migrate struct {
+		Favorites                []modelRef                 `json:"favorites"`
+		ProviderModelPreferences map[string]modelPreference `json:"providerModelPreferences"`
+	}
+	if err := reshape(patch["migrateModelPreferences"], &migrate); err != nil {
+		return nil, err
+	}
+
+	// Favourites: a whole list replaces; otherwise each change adds or removes one.
+	var favorites []modelRef
+	haveFavorites := false
+	for _, source := range []any{patch["favorites"], current["favorites"]} {
+		if source != nil {
+			if err := reshape(source, &favorites); err != nil {
+				return nil, err
+			}
+			haveFavorites = true
+			break
+		}
+	}
+	if !haveFavorites && migrate.Favorites != nil {
+		favorites, haveFavorites = migrate.Favorites, true
+	}
+	var favoriteChanges []struct {
+		modelRef
+		Favorite bool `json:"favorite"`
+	}
+	if err := reshape(patch["setModelFavorites"], &favoriteChanges); err != nil {
+		return nil, err
+	}
+	for _, change := range favoriteChanges {
+		haveFavorites = true
+		i := slices.Index(favorites, change.modelRef)
+		switch {
+		case change.Favorite && i < 0:
+			favorites = append(favorites, change.modelRef)
+		case !change.Favorite && i >= 0:
+			favorites = slices.Delete(favorites, i, i+1)
+		}
+	}
+
+	// Hidden models and model order, per provider instance.
+	var preferences map[string]modelPreference
+	havePreferences := false
+	for _, source := range []any{patch["providerModelPreferences"], current["providerModelPreferences"]} {
+		if source != nil {
+			if err := reshape(source, &preferences); err != nil {
+				return nil, err
+			}
+			havePreferences = true
+			break
+		}
+	}
+	if !havePreferences && migrate.ProviderModelPreferences != nil {
+		preferences, havePreferences = migrate.ProviderModelPreferences, true
+	}
+	var hiddenChanges []struct {
+		modelRef
+		Hidden bool `json:"hidden"`
+	}
+	if err := reshape(patch["setModelsHidden"], &hiddenChanges); err != nil {
+		return nil, err
+	}
+	var orderChange *struct {
+		Provider   string   `json:"provider"`
+		ModelOrder []string `json:"modelOrder"`
+	}
+	if err := reshape(patch["setProviderModelOrder"], &orderChange); err != nil {
+		return nil, err
+	}
+	if len(hiddenChanges) > 0 || orderChange != nil {
+		if preferences == nil {
+			preferences = map[string]modelPreference{}
+		}
+		havePreferences = true
+	}
+	for _, change := range hiddenChanges {
+		p := preferences[change.Provider]
+		p.HiddenModels = slices.DeleteFunc(slices.Clone(p.HiddenModels), func(m string) bool { return m == change.Model })
+		if change.Hidden {
+			p.HiddenModels = append(p.HiddenModels, change.Model)
+		}
+		preferences[change.Provider] = normalisePreference(p)
+	}
+	if orderChange != nil {
+		p := preferences[orderChange.Provider]
+		p.ModelOrder = slices.Clone(orderChange.ModelOrder)
+		preferences[orderChange.Provider] = normalisePreference(p)
+	}
+
+	rest := map[string]any{}
+	for k, v := range patch {
+		if !slices.Contains(modelPreferenceOperations, k) && k != "favorites" && k != "providerModelPreferences" && k != "projectSettingsOverrides" {
+			rest[k] = v
+		}
+	}
+	next := deepMerge(cloneJSON(current), rest).(map[string]any)
+	if haveFavorites {
+		if favorites == nil {
+			favorites = []modelRef{}
+		}
+		next["favorites"] = toJSONValue(favorites)
+	}
+	if havePreferences {
+		next["providerModelPreferences"] = toJSONValue(preferences)
+	}
+	if overrides, ok := patch["projectSettingsOverrides"].(map[string]any); ok {
+		next["projectSettingsOverrides"] = mergeProjectOverrides(next["projectSettingsOverrides"], overrides)
+	}
+	return next, nil
+}
+
+func normalisePreference(p modelPreference) modelPreference {
+	if p.HiddenModels == nil {
+		p.HiddenModels = []string{}
+	}
+	if p.ModelOrder == nil {
+		p.ModelOrder = []string{}
+	}
+	return p
+}
+
+// mergeProjectOverrides replaces or removes whole projects: within one, the patch's fields win,
+// and null removes the project.
+func mergeProjectOverrides(current any, patch map[string]any) map[string]any {
+	next := map[string]any{}
+	if existing, ok := current.(map[string]any); ok {
+		for k, v := range existing {
+			next[k] = v
+		}
+	}
+	for project, entry := range patch {
+		fields, ok := entry.(map[string]any)
+		if !ok {
+			delete(next, project)
+			continue
+		}
+		merged := map[string]any{}
+		if old, ok := next[project].(map[string]any); ok {
+			for k, v := range old {
+				merged[k] = v
+			}
+		}
+		for k, v := range fields {
+			merged[k] = v
+		}
+		if len(merged) == 0 {
+			delete(next, project)
+		} else {
+			next[project] = merged
+		}
+	}
+	return next
+}
+
+// deepMerge merges objects key by key; anything else in the patch replaces what was there.
+func deepMerge(current, patch any) any {
+	c, okC := current.(map[string]any)
+	p, okP := patch.(map[string]any)
+	if !okC || !okP {
+		return patch
+	}
+	for k, v := range p {
+		c[k] = deepMerge(c[k], v)
+	}
+	return c
+}
+
+// reshape decodes a JSON-shaped value into a typed one. A nil value leaves the target alone.
+func reshape(value any, into any) error {
+	if value == nil {
+		return nil
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, into)
+}
+
+func toJSONValue(v any) any {
+	var out any
+	_ = reshape(v, &out)
+	return out
+}
+
+// cloneJSON deep-copies a JSON object, giving an empty one for nil.
+func cloneJSON(m map[string]any) map[string]any {
+	out := map[string]any{}
+	if m != nil {
+		_ = reshape(m, &out)
+	}
+	return out
+}

@@ -337,7 +337,8 @@ func TestSessionStateAndConfigMatchContracts(t *testing.T) {
 	var session map[string]any
 	_ = json.NewDecoder(res.Body).Decode(&session)
 	check(t, "http:auth.session:success", session)
-	if session["authenticated"] != true {
+	// Clients refuse to send a settings change, a model favourite included, without settings:write.
+	if session["authenticated"] != true || !strings.Contains(mustJSON(session["permissions"]), `"settings:write"`) {
 		t.Fatalf("session = %v", session)
 	}
 	res, err = http.Get(e.http.URL + "/.well-known/t3/environment")

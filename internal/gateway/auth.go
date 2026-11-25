@@ -30,8 +30,8 @@ const (
 // runs the gateway, so it may also link the gateway to T3 Connect (relay:configure). A T3 Connect
 // session gets the narrower grant T3's own server gives it.
 var (
-	pairedPermissions  = []string{"orchestration:read", "orchestration:operate", "relay:read", "relay:write", "relay:configure"}
-	connectPermissions = []string{"orchestration:read", "orchestration:operate", "relay:read", "relay:write"}
+	pairedPermissions  = []string{"orchestration:read", "orchestration:operate", "settings:write", "relay:read", "relay:write", "relay:configure"}
+	connectPermissions = []string{"orchestration:read", "orchestration:operate", "settings:write", "relay:read", "relay:write"}
 	// The legacy `scopes` field of a session holds only these; `permissions` holds the rest.
 	legacyScopes = []string{"orchestration:read", "orchestration:operate", "relay:read", "relay:write", "terminal:operate", "access:read", "access:write"}
 )
