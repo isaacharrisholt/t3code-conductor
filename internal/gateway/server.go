@@ -69,6 +69,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/websocket-ticket", s.ticket)
 	mux.HandleFunc("POST /api/auth/websocket-ticket/{use}", s.ticket)
 	mux.HandleFunc("GET /ws", s.websocket)
+	mux.HandleFunc("GET /api/orchestration/shell", s.shellSnapshotHTTP)
+	mux.HandleFunc("GET /api/orchestration/threads/{threadId}", s.threadSnapshotHTTP("full"))
+	mux.HandleFunc("GET /api/orchestration/threads/{threadId}/bounded", s.threadSnapshotHTTP("bounded"))
+	mux.HandleFunc("GET /api/orchestration/threads/{threadId}/history", s.threadSnapshotHTTP("history"))
+	mux.HandleFunc("GET /api/projects", s.projectsSnapshotHTTP)
 	mux.HandleFunc("POST /api/connect/link-proof", s.linkProof)
 	mux.HandleFunc("POST /api/connect/relay-config", s.relayConfig)
 	mux.HandleFunc("GET /api/connect/link-state", s.linkStateHandler)
@@ -81,7 +86,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /pair", s.pairPage)
 	mux.HandleFunc("GET /{$}", s.pairPage)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		s.log.Debug("no such route", "method", r.Method, "path", r.URL.Path)
+		// A client asking for something the gateway lacks is worth seeing without --verbose.
+		s.log.Warn("no such route", "method", r.Method, "path", r.URL.Path)
 		http.NotFound(w, r)
 	})
 	return cors(mux)

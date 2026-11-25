@@ -158,6 +158,8 @@ type Project struct {
 	Scripts               []any               `json:"scripts"`
 	CreatedAt             string              `json:"createdAt"`
 	UpdatedAt             string              `json:"updatedAt"`
+	// Always null: a removed Conductor project leaves the list. The project list requires it.
+	DeletedAt *string `json:"deletedAt"`
 }
 
 type Lineage struct {

@@ -342,3 +342,40 @@ func waitForFile(t *testing.T, path, want string) {
 		}
 	}
 }
+
+// Clients load the sidebar and threads over HTTP as well as the socket.
+func TestOrchestrationOverHTTP(t *testing.T) {
+	e := newEnv(t)
+	get := func(path string) (int, map[string]any) {
+		t.Helper()
+		res, raw := e.call("GET", path, e.asPaired, nil)
+		return res.StatusCode, decodeInto(t, raw)
+	}
+
+	status, shell := get("/api/orchestration/shell")
+	check(t, "http:orchestration.shellSnapshot:success", shell)
+	if status != http.StatusOK || len(shell["threads"].([]any)) == 0 {
+		t.Fatalf("shell = %d %s", status, mustJSON(shell))
+	}
+	status, projects := get("/api/projects")
+	check(t, "http:projects.snapshot:success", projects)
+	if status != http.StatusOK || len(projects["projects"].([]any)) != 1 {
+		t.Fatalf("projects = %d %s", status, mustJSON(projects))
+	}
+	status, thread := get("/api/orchestration/threads/sess-1")
+	check(t, "http:orchestration.threadSnapshot:success", thread)
+	if status != http.StatusOK || len(thread["projection"].(map[string]any)["turnItems"].([]any)) == 0 {
+		t.Fatalf("thread = %d %s", status, mustJSON(thread))
+	}
+	status, bounded := get("/api/orchestration/threads/sess-1/bounded")
+	check(t, "schema:OrchestrationV2ThreadProjection", bounded["projection"])
+	if status != http.StatusOK || bounded["hasMoreHistory"] != false {
+		t.Fatalf("bounded = %d %s", status, mustJSON(bounded))
+	}
+	if status, _ := get("/api/orchestration/threads/nope"); status != http.StatusNotFound {
+		t.Fatalf("an unknown thread answered %d", status)
+	}
+	if res, _ := e.call("GET", "/api/orchestration/shell", nil, nil); res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("the shell answered %d without a token", res.StatusCode)
+	}
+}
