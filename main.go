@@ -45,9 +45,14 @@ func run() error {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	// `go install …@v1.2.3` records the module version; a local build stays "dev".
-	if info, ok := debug.ReadBuildInfo(); ok && gateway.Version == "dev" && info.Main.Version != "" && info.Main.Version != "(devel)" {
-		gateway.Version = info.Main.Version
+	// Name the build by its commit. Go's module version would come from T3 Code's release tags,
+	// which this repository's history still carries.
+	if info, ok := debug.ReadBuildInfo(); ok && gateway.Version == "dev" {
+		for _, s := range info.Settings {
+			if s.Key == "vcs.revision" && len(s.Value) >= 10 {
+				gateway.Version = "dev-" + s.Value[:10]
+			}
+		}
 	}
 	if *version {
 		fmt.Printf("t3code-conductor %s (T3 Code contracts %s)\n", gateway.Version, contracts.Tag())

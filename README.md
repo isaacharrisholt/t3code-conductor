@@ -18,14 +18,17 @@ ids in a small JSON file.
 
 ## Install
 
-With [mise](https://mise.jdx.dev):
+From a checkout, with [mise](https://mise.jdx.dev) providing Go:
 
 ```sh
-GOPRIVATE=github.com/isaacharrisholt mise use -g go:github.com/isaacharrisholt/t3code-conductor@latest
+git clone git@github.com:isaacharrisholt/t3code-conductor.git && cd t3code-conductor
+mise exec -- go install .   # puts t3code-conductor in $(go env GOPATH)/bin
 ```
 
-Or with Go 1.27+: `go install github.com/isaacharrisholt/t3code-conductor@latest`. The repository is
-private, so Go needs `GOPRIVATE` and git access to it either way.
+Pull and run the same command to update. Installing by module path
+(`mise use -g go:github.com/isaacharrisholt/t3code-conductor@latest`) also works, but only while
+Go can fetch the private repository: it needs `GOPRIVATE=github.com/isaacharrisholt` and
+credentials for `https://github.com`.
 
 ## Configure
 
