@@ -37,6 +37,16 @@ type Workspace struct {
 	CreatedAt      string `json:"createdAt"`
 	DeepLink       string `json:"deepLink"`
 	LastActivityAt string `json:"lastActivityAt"`
+	// While Conductor prepares the workspace: building_snapshot | preparing | setting_up | updating.
+	LifecycleStep string `json:"lifecycleStep,omitempty"`
+}
+
+type WorkspaceStatus struct {
+	WorkspaceID   string `json:"workspaceId"`
+	Status        string `json:"status"`
+	LifecycleStep string `json:"lifecycleStep"`
+	UpdatedAt     string `json:"updatedAt"`
+	ErrorMessage  string `json:"errorMessage"`
 }
 
 type Section struct {
@@ -237,6 +247,12 @@ func (c *Client) ListWorkspaces(ctx context.Context, opts WorkspaceQuery) ([]Wor
 func (c *Client) GetWorkspace(ctx context.Context, workspaceID string) (Workspace, error) {
 	var out Workspace
 	err := c.do(ctx, http.MethodGet, "/v0/workspaces/"+url.PathEscape(workspaceID), nil, nil, &out)
+	return out, err
+}
+
+func (c *Client) GetWorkspaceStatus(ctx context.Context, workspaceID string) (WorkspaceStatus, error) {
+	var out WorkspaceStatus
+	err := c.do(ctx, http.MethodGet, "/v0/workspaces/"+url.PathEscape(workspaceID)+"/status", nil, nil, &out)
 	return out, err
 }
 

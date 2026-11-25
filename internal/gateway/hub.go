@@ -31,6 +31,8 @@ type Hub struct {
 	configChanged func()
 	// Lists a remote's branches; tests replace it.
 	lsRemote func(ctx context.Context, remote string) ([]string, string, error)
+	// How often a workspace being prepared is checked on; tests shorten it.
+	setupInterval time.Duration
 
 	mu       sync.Mutex
 	projects map[string]conductor.Project
@@ -122,6 +124,7 @@ func NewHub(cfg config.Config, api *conductor.Client, store *Store, log *slog.Lo
 		wake:             make(chan struct{}, 1),
 		configChanged:    func() {},
 		lsRemote:         lsRemote,
+		setupInterval:    fastInterval,
 		refs:             map[string]remoteRefs{},
 		projects:         map[string]conductor.Project{},
 		sections:         map[string]conductor.Section{},

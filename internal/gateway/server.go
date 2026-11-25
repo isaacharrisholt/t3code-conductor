@@ -298,7 +298,8 @@ func (s *Server) rpcGroup(r *http.Request) *rpc.Group {
 				defer hub.mu.Unlock()
 				return map[string]any{"schemaVersion": 2, "snapshotSequence": hub.seq, "projects": []any{}, "threads": []any{}}, nil
 			},
-			"vcs.listRefs": hub.ListRefs,
+			"vcs.listRefs":      hub.ListRefs,
+			"vcs.refreshStatus": hub.RefreshVcsStatus,
 			// Conductor's workspaces have no local checkout: no source control to find, no task
 			// folder, and no workspace file to serve.
 			"server.discoverSourceControl": func(context.Context, json.RawMessage) (any, error) {
@@ -372,6 +373,28 @@ func (s *Server) rpcGroup(r *http.Request) *rpc.Group {
 			// Conductor runs no scheduled tasks; an empty list beats a page that never loads.
 			"scheduledTasks.subscribe": func(ctx context.Context, _ json.RawMessage, emit func(...any) error) error {
 				if err := emit(map[string]any{"tasks": []any{}, "timeZone": nil}); err != nil {
+					return err
+				}
+				<-ctx.Done()
+				return nil
+			},
+			"subscribeVcsStatus":     hub.StreamVcsStatus,
+			"subscribeWorktreeSetup": hub.StreamWorktreeSetup,
+			// The gateway has no simulators or devices, and clones no projects.
+			"subscribeDeviceState": func(ctx context.Context, _ json.RawMessage, emit func(...any) error) error {
+				err := emit(map[string]any{
+					"hostStatus": "disabled", "hostStatusDetail": "Conductor runs no devices.", "hostStatuses": map[string]any{},
+					"devices": []any{}, "sessions": []any{}, "onboardingCompleted": false, "agentAccessEnabled": false,
+					"hubBasePath": "", "revision": 0, "hosts": []any{},
+				})
+				if err != nil {
+					return err
+				}
+				<-ctx.Done()
+				return nil
+			},
+			"subscribeProjectClones": func(ctx context.Context, _ json.RawMessage, emit func(...any) error) error {
+				if err := emit([]any{}); err != nil {
 					return err
 				}
 				<-ctx.Done()

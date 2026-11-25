@@ -116,6 +116,19 @@ func (f *Fake) AddWorkspace(id, projectID, name string) {
 	f.workspaces[id] = &conductor.Workspace{ID: id, ProjectID: projectID, Name: name, State: "ready", RepoURL: "", CreatedAt: now, LastActivityAt: now}
 }
 
+// advanceSetup moves a workspace being prepared one step on each status read: preparing, then
+// the setup script, then ready.
+func (f *Fake) advanceSetup(w *conductor.Workspace) {
+	if w.State != "initializing" {
+		return
+	}
+	if w.LifecycleStep == "preparing" {
+		w.LifecycleStep = "setting_up"
+		return
+	}
+	w.State, w.LifecycleStep = "ready", ""
+}
+
 // ArchiveWorkspace archives a workspace whose last activity was at a given time.
 func (f *Fake) ArchiveWorkspace(id string, lastActivity time.Time) {
 	f.mu.Lock()
@@ -251,6 +264,14 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, ws)
+	case r.Method == http.MethodGet && len(parts) == 4 && parts[1] == "workspaces" && parts[3] == "status":
+		ws := f.workspaces[parts[2]]
+		if ws == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"userMessage": "No such workspace."})
+			return
+		}
+		f.advanceSetup(ws)
+		writeJSON(w, http.StatusOK, conductor.WorkspaceStatus{WorkspaceID: ws.ID, Status: ws.State, LifecycleStep: ws.LifecycleStep, UpdatedAt: f.stamp()})
 	case len(parts) == 4 && parts[1] == "workspaces" && parts[3] == "sessions":
 		var out []conductor.Session
 		for _, s := range f.sortedSessions() {
@@ -323,7 +344,8 @@ func (f *Fake) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&in)
 	wsID := f.id("workspace")
 	now := f.stamp()
-	f.workspaces[wsID] = &conductor.Workspace{ID: wsID, ProjectID: in.ProjectID, Name: "new-workspace-" + wsID, State: "ready", CreatedAt: now, LastActivityAt: now}
+	// Conductor prepares a new workspace's machine before it is ready; see advanceSetup.
+	f.workspaces[wsID] = &conductor.Workspace{ID: wsID, ProjectID: in.ProjectID, Name: "new-workspace-" + wsID, State: "initializing", LifecycleStep: "preparing", CreatedAt: now, LastActivityAt: now}
 	s := &session{Session: conductor.Session{ID: f.id("session"), Name: "New session", Model: in.Model}, workspaceID: wsID, status: "idle"}
 	f.sessions[s.ID] = s
 	if in.Message != "" {

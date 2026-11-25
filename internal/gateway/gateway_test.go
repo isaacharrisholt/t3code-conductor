@@ -64,6 +64,7 @@ func newEnvWith(t *testing.T, intercept interceptor, hide ...config.HideRule) *e
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	hub := NewHub(cfg, conductor.NewClient(api.URL, "test-key"), store, log)
+	hub.setupInterval = 10 * time.Millisecond
 	hub.lsRemote = func(context.Context, string) ([]string, string, error) {
 		return []string{"feature/login", "main", "release"}, "main", nil
 	}
@@ -237,7 +238,7 @@ type stream struct {
 	c      *client
 	id     string
 	method string
-	values []map[string]any
+	values []any
 }
 
 func (c *client) subscribe(method string, payload any) *stream {
@@ -246,13 +247,18 @@ func (c *client) subscribe(method string, payload any) *stream {
 
 func (s *stream) next() map[string]any {
 	s.c.t.Helper()
+	return s.nextValue().(map[string]any)
+}
+
+// nextValue is the next value of any shape, such as null or a list.
+func (s *stream) nextValue() any {
+	s.c.t.Helper()
 	for len(s.values) == 0 {
 		frame := s.c.next(s.id)
 		if frame["_tag"] != "Chunk" {
 			s.c.t.Fatalf("%s ended: %s", s.method, mustJSON(frame))
 		}
-		for _, v := range frame["values"].([]any) {
-			value := v.(map[string]any)
+		for _, value := range frame["values"].([]any) {
 			checkStreamValue(s.c.t, s.method, value)
 			s.values = append(s.values, value)
 		}
@@ -272,12 +278,13 @@ func (s *stream) until(match func(map[string]any) bool) map[string]any {
 	}
 }
 
-func checkStreamValue(t *testing.T, method string, value map[string]any) {
+func checkStreamValue(t *testing.T, method string, v any) {
 	t.Helper()
 	if method != "orchestration.subscribeThread" {
-		check(t, "rpc:"+method+":success", value)
+		check(t, "rpc:"+method+":success", v)
 		return
 	}
+	value := v.(map[string]any)
 	// Thread stream items are wrapped in a compact-id transform, so their parts are checked.
 	switch value["kind"] {
 	case "snapshot":
@@ -615,6 +622,25 @@ func TestLaunchingAThread(t *testing.T) {
 	if fresh["threadId"] != "thread-b" {
 		t.Fatalf("threadId = %v", fresh["threadId"])
 	}
+	// While Conductor prepares the new workspace, the thread shows its setup, step by step.
+	setup := c.subscribe("subscribeWorktreeSetup", map[string]any{"threadId": "thread-b"})
+	var stages []string
+	for phase := ""; phase != "done"; {
+		value := setup.next()
+		phase = value["phase"].(string)
+		var states []string
+		for _, s := range value["stages"].([]any) {
+			states = append(states, s.(map[string]any)["status"].(string))
+		}
+		stages = append(stages, phase+":"+strings.Join(states, "/"))
+	}
+	if got := strings.Join(stages, " "); got != "running:running/pending running:done/running done:done/done" {
+		t.Fatalf("setup = %s", got)
+	}
+	// A thread in a ready workspace has no setup to show.
+	if v := c.subscribe("subscribeWorktreeSetup", map[string]any{"threadId": "thread-a"}).nextValue(); v != nil {
+		t.Fatalf("setup of a ready workspace = %v", v)
+	}
 	// Once the new workspace moves, the gateway reads its sessions again. The one Conductor
 	// opened it with stays out of view.
 	e.fake.Now = func() time.Time { return time.Now().Add(time.Minute) }
@@ -630,8 +656,6 @@ func TestLaunchingAThread(t *testing.T) {
 	}
 }
 
-// A sweep that fails part-way must read the remaining workspaces next time, not take them as
-// already read.
 // A sweep reads sessions only where a thread could show: not in workspaces a hide rule hides
 // whole, nor in ones archived long ago.
 func TestSweepSkipsHiddenAndLongArchivedWorkspaces(t *testing.T) {
@@ -654,6 +678,8 @@ func TestSweepSkipsHiddenAndLongArchivedWorkspaces(t *testing.T) {
 	}
 }
 
+// A sweep that fails part-way must read the remaining workspaces next time, not take them as
+// already read.
 func TestSweepThatFailsPartWayCatchesUpNextTime(t *testing.T) {
 	var failed atomic.Bool
 	e := newEnvWith(t, func(w http.ResponseWriter, r *http.Request) bool {
@@ -778,5 +804,26 @@ func TestPreflightWithoutOriginIsAllowed(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusNoContent || res.Header.Get("Access-Control-Allow-Origin") != "*" {
 		t.Fatalf("preflight = %d, allow origin %q", res.StatusCode, res.Header.Get("Access-Control-Allow-Origin"))
+	}
+}
+
+// Requests about a thread's checkout get answers T3 can show: the workspace's branch, and empty
+// device and clone lists.
+func TestCheckoutRequestsAnswer(t *testing.T) {
+	e := newEnv(t)
+	c := e.connect()
+	status := c.call("vcs.refreshStatus", map[string]any{"cwd": workspacePath("ws-1")})
+	if status["_tag"] != "Success" || status["value"].(map[string]any)["refName"] != "fix-login" {
+		t.Fatalf("refreshStatus = %s", mustJSON(status))
+	}
+	if local := c.subscribe("subscribeVcsStatus", map[string]any{"cwd": workspacePath("ws-1")}).next()["local"].(map[string]any); local["refName"] != "fix-login" {
+		t.Fatalf("vcs status = %s", mustJSON(local))
+	}
+	if outside := c.call("vcs.refreshStatus", map[string]any{"cwd": "/tmp"}); outside["value"].(map[string]any)["isRepo"] != false {
+		t.Fatalf("status outside Conductor = %s", mustJSON(outside))
+	}
+	c.subscribe("subscribeDeviceState", map[string]any{}).next()
+	if clones := c.subscribe("subscribeProjectClones", map[string]any{}).nextValue(); len(clones.([]any)) != 0 {
+		t.Fatalf("clones = %v", clones)
 	}
 }
