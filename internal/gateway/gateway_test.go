@@ -1020,3 +1020,32 @@ func TestLongTranscriptsLoadWholeAndOnce(t *testing.T) {
 		t.Fatalf("%d page reads for %d pages: the transcript was read more than once", reads, pages)
 	}
 }
+
+// Conductor's workspace list leaves out each workspace's project. A workspace goes under the
+// project with its repository, and when two projects share a repository it is read alone, once.
+func TestWorkspacesFindTheirProjects(t *testing.T) {
+	e := newEnv(t)
+	e.fake.AddProject("proj-fork", "Widgets again", "https://github.com/acme/widgets")
+	e.fake.AddWorkspace("ws-fork", "proj-fork", "fork-fix")
+	e.fake.AddSession("sess-fork", "ws-fork", "Fix in the other project", "Fix it there")
+	e.poll()
+	e.poll()
+	c := e.connect()
+	projects := map[string]string{}
+	for _, th := range c.subscribe("orchestration.subscribeShell", map[string]any{}).next()["snapshot"].(map[string]any)["threads"].([]any) {
+		row := th.(map[string]any)
+		projects[row["id"].(string)] = row["projectId"].(string)
+	}
+	if projects["sess-1"] != "proj-1" || projects["sess-fork"] != "proj-fork" {
+		t.Fatalf("projects = %v", projects)
+	}
+	reads := 0
+	for _, call := range e.fake.Calls {
+		if call == "GET /v0/workspaces/ws-fork" || call == "GET /v0/workspaces/ws-1" {
+			reads++
+		}
+	}
+	if reads != 2 {
+		t.Fatalf("workspaces read alone %d times over two sweeps, want once each", reads)
+	}
+}

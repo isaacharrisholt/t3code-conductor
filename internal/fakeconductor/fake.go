@@ -127,7 +127,17 @@ func (f *Fake) AddWorkspace(id, projectID, name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	now := f.stamp()
-	f.workspaces[id] = &conductor.Workspace{ID: id, ProjectID: projectID, Name: name, State: "ready", RepoURL: "", CreatedAt: now, LastActivityAt: now}
+	f.workspaces[id] = &conductor.Workspace{ID: id, ProjectID: projectID, Name: name, State: "ready", RepoURL: f.remoteOf(projectID), CreatedAt: now, LastActivityAt: now}
+}
+
+// remoteOf is a project's git remote, which Conductor gives each of its workspaces as repoUrl.
+func (f *Fake) remoteOf(projectID string) string {
+	for _, p := range f.projects {
+		if p.ID == projectID {
+			return p.GitRemote
+		}
+	}
+	return ""
 }
 
 // advanceSetup moves a workspace being prepared one step on each status read: preparing, then
@@ -359,7 +369,10 @@ func (f *Fake) listWorkspaces(r *http.Request) []conductor.Workspace {
 		if last, _ := time.Parse(time.RFC3339Nano, w.LastActivityAt); last.Before(since) {
 			continue
 		}
-		out = append(out, *w)
+		// Conductor's workspace list leaves the project out; reading one workspace gives it.
+		listed := *w
+		listed.ProjectID = ""
+		out = append(out, listed)
 	}
 	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
 	return out
@@ -375,7 +388,7 @@ func (f *Fake) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	wsID := f.id("workspace")
 	now := f.stamp()
 	// Conductor prepares a new workspace's machine before it is ready; see advanceSetup.
-	f.workspaces[wsID] = &conductor.Workspace{ID: wsID, ProjectID: in.ProjectID, Name: "new-workspace-" + wsID, State: "initializing", LifecycleStep: "preparing", CreatedAt: now, LastActivityAt: now}
+	f.workspaces[wsID] = &conductor.Workspace{ID: wsID, ProjectID: in.ProjectID, Name: "new-workspace-" + wsID, State: "initializing", LifecycleStep: "preparing", RepoURL: f.remoteOf(in.ProjectID), CreatedAt: now, LastActivityAt: now}
 	s := &session{Session: conductor.Session{ID: f.id("session"), Name: "New session", Model: in.Model}, workspaceID: wsID, status: "idle"}
 	f.sessions[s.ID] = s
 	if in.Message != "" {

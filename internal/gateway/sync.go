@@ -23,8 +23,8 @@ const (
 	sweepConcurrency = 6
 	// A workspace active this recently may have a working session, so its statuses are read.
 	liveWindow = 10 * time.Minute
-	// Projects rarely change, so most sweeps reuse the last list.
-	projectsEvery = 10
+	// Every this many sweeps, week-old uploads nobody sent are dropped.
+	pruneEvery = 10
 )
 
 // Run polls Conductor until ctx ends. Sweeps and fast polls run on loops of their own, so a
@@ -39,7 +39,7 @@ func (h *Hub) sweepLoop(ctx context.Context) {
 	for {
 		delay := sweepInterval
 		if h.waitForBackoff(ctx) {
-			err := h.sweep(ctx, sweeps%projectsEvery == 0)
+			err := h.sweep(ctx)
 			h.recordOutcome("sweep", err)
 			h.mu.Lock()
 			resweep := h.resweep
@@ -52,7 +52,7 @@ func (h *Hub) sweepLoop(ctx context.Context) {
 				delay = fastInterval
 			default:
 				sweeps++
-				if sweeps%projectsEvery == 0 {
+				if sweeps%pruneEvery == 0 {
 					h.pruneUploads()
 				}
 			}
@@ -140,16 +140,13 @@ func (h *Hub) problemLocked() string {
 // sweep reads recent workspaces and the sessions of those that moved. Lists read before a
 // change T3 made (a settle, rename or launch) are stale, so they are dropped and the sweep runs
 // again on the next tick.
-func (h *Hub) sweep(ctx context.Context, withProjects bool) error {
+func (h *Hub) sweep(ctx context.Context) error {
 	h.mu.Lock()
 	gen := h.localGen
 	h.mu.Unlock()
-	var projects []conductor.Project
-	if withProjects {
-		var err error
-		if projects, err = h.api.ListProjects(ctx); err != nil {
-			return err
-		}
+	projects, err := h.api.ListProjects(ctx)
+	if err != nil {
+		return err
 	}
 	sections, err := h.api.ListSections(ctx)
 	if err != nil {
@@ -173,6 +170,9 @@ func (h *Hub) sweep(ctx context.Context, withProjects bool) error {
 			workspaces = append(workspaces, w)
 		}
 	}
+	if err := h.placeWorkspaces(ctx, projects, workspaces); err != nil {
+		return err
+	}
 
 	h.mu.Lock()
 	if h.localGen != gen {
@@ -180,11 +180,9 @@ func (h *Hub) sweep(ctx context.Context, withProjects bool) error {
 		h.mu.Unlock()
 		return nil
 	}
-	if withProjects {
-		h.projects = map[string]conductor.Project{}
-		for _, p := range projects {
-			h.projects[p.ID] = p
-		}
+	h.projects = map[string]conductor.Project{}
+	for _, p := range projects {
+		h.projects[p.ID] = p
 	}
 	h.sections = map[string]conductor.Section{}
 	h.pinnedSection = conductor.Section{}
@@ -233,6 +231,46 @@ func (h *Hub) sweep(ctx context.Context, withProjects bool) error {
 	h.mu.Unlock()
 
 	return h.readSessions(ctx, moved)
+}
+
+// placeWorkspaces fills in each workspace's project, which Conductor's workspace list leaves
+// out. A workspace belongs to the project with its repository; when several projects share
+// one, or none has it, the workspace is read on its own, once, since its project never changes.
+func (h *Hub) placeWorkspaces(ctx context.Context, projects []conductor.Project, workspaces []conductor.Workspace) error {
+	byRepository := map[string][]string{}
+	for _, p := range projects {
+		if key := repositoryKey(p.GitRemote); key != "" {
+			byRepository[key] = append(byRepository[key], p.ID)
+		}
+	}
+	for i := range workspaces {
+		w := &workspaces[i]
+		if w.ProjectID != "" {
+			continue
+		}
+		if ids := byRepository[repositoryKey(w.RepoURL)]; len(ids) == 1 {
+			w.ProjectID = ids[0]
+			continue
+		}
+		h.mu.Lock()
+		w.ProjectID = h.workspaceProjects[w.ID]
+		h.mu.Unlock()
+		if w.ProjectID != "" {
+			continue
+		}
+		full, err := h.api.GetWorkspace(ctx, w.ID)
+		if err != nil {
+			if threadOnly(err) {
+				continue
+			}
+			return err
+		}
+		w.ProjectID = full.ProjectID
+		h.mu.Lock()
+		h.workspaceProjects[w.ID] = full.ProjectID
+		h.mu.Unlock()
+	}
+	return nil
 }
 
 // readSessions reads the session lists of moved workspaces, a few at a time. The first error
@@ -567,7 +605,7 @@ func (th *Thread) settleArrivals() {
 
 // PollOnce runs one sweep and one fast poll. Tests drive the hub with it instead of Run.
 func (h *Hub) PollOnce(ctx context.Context) error {
-	if err := h.sweep(ctx, true); err != nil {
+	if err := h.sweep(ctx); err != nil {
 		return err
 	}
 	return h.fastPoll(ctx)

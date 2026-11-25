@@ -42,6 +42,8 @@ type Hub struct {
 	remoteFiles map[string]remoteFile
 	// First transcript reads under way, by thread.
 	loading map[string]*transcriptLoad
+	// Projects of workspaces that had to be read alone to learn them; see placeWorkspaces.
+	workspaceProjects map[string]string
 
 	mu       sync.Mutex
 	projects map[string]conductor.Project
@@ -130,27 +132,28 @@ func (s *subscriber) take() (items []any, resync bool) {
 func NewHub(cfg config.Config, api *conductor.Client, store *Store, log *slog.Logger) *Hub {
 	return &Hub{
 		cfg: cfg, api: api, store: store, log: log, now: time.Now,
-		wake:             make(chan struct{}, 1),
-		configChanged:    func() {},
-		lsRemote:         lsRemote,
-		setupInterval:    fastInterval,
-		uploadsDir:       filepath.Join(filepath.Dir(store.path), "uploads"),
-		urlKey:           newURLKey(),
-		remoteFiles:      map[string]remoteFile{},
-		loading:          map[string]*transcriptLoad{},
-		refs:             map[string]remoteRefs{},
-		projects:         map[string]conductor.Project{},
-		sections:         map[string]conductor.Section{},
-		workspaces:       map[string]conductor.Workspace{},
-		threads:          map[string]*Thread{},
-		dirty:            map[string]bool{},
-		refetch:          map[string]bool{},
-		problems:         map[string]string{},
-		hiddenWorkspaces: map[string]bool{},
-		shellRows:        map[string]published[t3.ThreadShell]{},
-		shellProjects:    map[string]published[t3.Project]{},
-		shellSubs:        map[*subscriber]struct{}{},
-		open:             map[string]*openThread{},
+		wake:              make(chan struct{}, 1),
+		configChanged:     func() {},
+		lsRemote:          lsRemote,
+		setupInterval:     fastInterval,
+		uploadsDir:        filepath.Join(filepath.Dir(store.path), "uploads"),
+		urlKey:            newURLKey(),
+		remoteFiles:       map[string]remoteFile{},
+		loading:           map[string]*transcriptLoad{},
+		workspaceProjects: map[string]string{},
+		refs:              map[string]remoteRefs{},
+		projects:          map[string]conductor.Project{},
+		sections:          map[string]conductor.Section{},
+		workspaces:        map[string]conductor.Workspace{},
+		threads:           map[string]*Thread{},
+		dirty:             map[string]bool{},
+		refetch:           map[string]bool{},
+		problems:          map[string]string{},
+		hiddenWorkspaces:  map[string]bool{},
+		shellRows:         map[string]published[t3.ThreadShell]{},
+		shellProjects:     map[string]published[t3.Project]{},
+		shellSubs:         map[*subscriber]struct{}{},
+		open:              map[string]*openThread{},
 	}
 }
 
