@@ -675,3 +675,19 @@ func TestStopHoldsTheQueueUntilResumed(t *testing.T) {
 		t.Fatal("the queued message did not go after Resume")
 	}
 }
+
+// The desktop app sends preflights without an Origin header, so they must still be answered.
+func TestPreflightWithoutOriginIsAllowed(t *testing.T) {
+	e := newEnv(t)
+	req, _ := http.NewRequest(http.MethodOptions, e.http.URL+"/.well-known/t3/environment", nil)
+	req.Header.Set("Access-Control-Request-Method", "GET")
+	req.Header.Set("Access-Control-Request-Headers", "b3,traceparent")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusNoContent || res.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("preflight = %d, allow origin %q", res.StatusCode, res.Header.Get("Access-Control-Allow-Origin"))
+	}
+}

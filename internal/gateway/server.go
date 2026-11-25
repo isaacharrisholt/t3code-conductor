@@ -95,19 +95,18 @@ func (s *Server) Handler() http.Handler {
 	return cors(mux)
 }
 
-// cors lets the hosted app and T3 Code's other origins call the gateway. Every route but the
-// descriptor needs a bearer token, so no ambient credential is exposed.
+// cors lets the hosted app and T3 Code's other origins call the gateway. It answers every
+// request, as T3 Code's own server does, because the desktop app sends its preflights without an
+// Origin header. A wildcard is safe: every route but the descriptor needs a bearer token, so no
+// ambient credential is exposed.
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if origin := r.Header.Get("Origin"); origin != "" {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "authorization, content-type, dpop, x-t3-orchestration-protocol, traceparent, b3")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Max-Age", "600")
-			if r.Header.Get("Access-Control-Request-Private-Network") == "true" {
-				w.Header().Set("Access-Control-Allow-Private-Network", "true")
-			}
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "authorization, content-type, dpop, x-t3-orchestration-protocol, traceparent, b3")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Max-Age", "600")
+		if r.Header.Get("Access-Control-Request-Private-Network") == "true" {
+			w.Header().Set("Access-Control-Allow-Private-Network", "true")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
