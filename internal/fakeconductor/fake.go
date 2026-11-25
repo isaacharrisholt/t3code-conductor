@@ -36,6 +36,10 @@ type session struct {
 	workspaceID string
 	status      string
 	messages    []conductor.Message
+	// The prompt the running turn answers.
+	turnID string
+	// Conductor reports a session idle for a moment after a send, until the turn starts.
+	starting bool
 }
 
 func New() *Fake {
@@ -68,18 +72,6 @@ func (f *Fake) AddWorkspace(id, projectID, name string) {
 	f.workspaces[id] = &conductor.Workspace{ID: id, ProjectID: projectID, Name: name, State: "ready", RepoURL: "", CreatedAt: now, LastActivityAt: now}
 }
 
-// AddSession adds a session whose transcript already holds each prompt with an answer.
-func (f *Fake) AddSession(id, workspaceID, name string, prompts ...string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	s := &session{Session: conductor.Session{ID: id, Name: name, Model: "opus-5-5-1m", Effort: "high"}, workspaceID: workspaceID, status: "idle"}
-	f.sessions[id] = s
-	for _, prompt := range prompts {
-		f.appendPrompt(s, f.id("prompt"), prompt)
-		f.appendAnswer(s, prompt)
-	}
-}
-
 func (f *Fake) appendMessage(s *session, kind string, content any) {
 	raw, _ := json.Marshal(content)
 	s.messages = append(s.messages, conductor.Message{
@@ -90,23 +82,59 @@ func (f *Fake) appendMessage(s *session, kind string, content any) {
 	}
 }
 
-func (f *Fake) appendPrompt(s *session, messageID, text string) {
-	f.appendMessage(s, "userMessage", map[string]any{"id": messageID, "text": text})
+// appendPrompt records a prompt as real Conductor does: under an id of its own, whatever id
+// the caller sent, with the text in `message`.
+func (f *Fake) appendPrompt(s *session, text string) string {
+	turnID := f.id("turn")
+	f.appendMessage(s, "userMessage", map[string]any{
+		"eventId": f.id("event"), "type": "userMessage", "id": turnID, "deliveryAttemptId": turnID, "turnId": turnID,
+		"message": text, "state": "sent", "senderApiKeyName": "T3 Code",
+	})
+	return turnID
 }
 
-func (f *Fake) appendAnswer(s *session, prompt string) {
+// agent records one agent event in Conductor's envelope.
+func (f *Fake) agent(s *session, turnID string, payload map[string]any) {
+	f.appendMessage(s, "agent", map[string]any{
+		"eventId": f.id("event"), "type": "agent", "rawPayload": payload, "userMessageId": turnID, "turnId": turnID,
+	})
+}
+
+// appendAnswer records a Claude turn the way Conductor relays one: lifecycle and system
+// events around the SDK's assistant, tool result and result messages.
+func (f *Fake) appendAnswer(s *session, turnID, prompt string) {
 	toolID := f.id("tool")
-	f.appendMessage(s, "agent", map[string]any{"rawPayload": map[string]any{"type": "assistant", "message": map[string]any{"content": []any{
+	messageID := f.id("msg")
+	f.agent(s, turnID, map[string]any{"type": "system", "subtype": "session_state_changed", "state": "running"})
+	f.agent(s, turnID, map[string]any{"type": "command_lifecycle", "state": "started"})
+	f.agent(s, turnID, map[string]any{"type": "system", "subtype": "init", "model": "claude-opus-5-5"})
+	f.agent(s, turnID, map[string]any{"type": "rate_limit_event", "rate_limit_info": map[string]any{"status": "allowed"}})
+	f.agent(s, turnID, map[string]any{"type": "assistant", "message": map[string]any{"id": messageID, "role": "assistant", "content": []any{
 		map[string]any{"type": "thinking", "thinking": "Looking at the workspace first."},
+	}}})
+	f.agent(s, turnID, map[string]any{"type": "assistant", "message": map[string]any{"id": messageID, "role": "assistant", "content": []any{
 		map[string]any{"type": "tool_use", "id": toolID, "name": "Bash", "input": map[string]any{"command": "git status --short"}},
-	}}}})
-	f.appendMessage(s, "agent", map[string]any{"rawPayload": map[string]any{"type": "user", "message": map[string]any{"content": []any{
+	}}})
+	f.agent(s, turnID, map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []any{
 		map[string]any{"type": "tool_result", "tool_use_id": toolID, "content": " M README.md"},
-	}}}})
-	f.appendMessage(s, "agent", map[string]any{"rawPayload": map[string]any{"type": "assistant", "message": map[string]any{"content": []any{
+	}}})
+	f.agent(s, turnID, map[string]any{"type": "assistant", "message": map[string]any{"id": f.id("msg"), "role": "assistant", "content": []any{
 		map[string]any{"type": "text", "text": "Done: " + prompt},
-	}}}})
-	f.appendMessage(s, "agent", map[string]any{"rawPayload": map[string]any{"type": "result", "subtype": "success", "is_error": false}})
+	}}})
+	f.agent(s, turnID, map[string]any{"type": "result", "subtype": "success", "is_error": false, "stop_reason": "end_turn"})
+	f.agent(s, turnID, map[string]any{"type": "command_lifecycle", "state": "completed"})
+	f.agent(s, turnID, map[string]any{"type": "system", "subtype": "session_state_changed", "state": "idle"})
+}
+
+// AddSession adds a session whose transcript already holds each prompt with an answer.
+func (f *Fake) AddSession(id, workspaceID, name string, prompts ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := &session{Session: conductor.Session{ID: id, Name: name, Model: "opus-5-5-1m", Effort: "high"}, workspaceID: workspaceID, status: "idle"}
+	f.sessions[id] = s
+	for _, prompt := range prompts {
+		f.appendAnswer(s, f.appendPrompt(s, prompt), prompt)
+	}
 }
 
 // Finish ends a session's running turn with an answer.
@@ -120,20 +148,21 @@ func (f *Fake) Finish(sessionID string) {
 	prompt := ""
 	for i := len(s.messages) - 1; i >= 0; i-- {
 		var content struct {
-			Text string `json:"text"`
+			Message string `json:"message"`
 		}
 		if s.messages[i].Type == "userMessage" && json.Unmarshal(s.messages[i].Content, &content) == nil {
-			prompt = content.Text
+			prompt = content.Message
 			break
 		}
 	}
-	f.appendAnswer(s, prompt)
-	s.status = "idle"
+	f.appendAnswer(s, s.turnID, prompt)
+	s.status, s.starting = "idle", false
 }
 
-func (f *Fake) startTurn(s *session, messageID, text string) {
-	f.appendPrompt(s, messageID, text)
-	s.status = "working"
+// startTurn takes a prompt. The caller's message id is ignored, as real Conductor ignores it.
+func (f *Fake) startTurn(s *session, _ string, text string) {
+	s.turnID = f.appendPrompt(s, text)
+	s.status, s.starting = "working", true
 	if f.ReplyAfter > 0 {
 		id := s.ID
 		time.AfterFunc(f.ReplyAfter, func() { f.Finish(id) })
@@ -266,7 +295,12 @@ func (f *Fake) sessionRoute(w http.ResponseWriter, r *http.Request, parts []stri
 	}
 	switch {
 	case action == "status":
-		writeJSON(w, http.StatusOK, conductor.SessionStatus{WorkspaceID: s.workspaceID, SessionID: s.ID, Status: s.status, UpdatedAt: f.stamp()})
+		status := s.status
+		if s.starting {
+			// The first read after a send still finds the session idle.
+			status, s.starting = "idle", false
+		}
+		writeJSON(w, http.StatusOK, conductor.SessionStatus{WorkspaceID: s.workspaceID, SessionID: s.ID, Status: status, UpdatedAt: f.stamp()})
 	case action == "messages" && r.Method == http.MethodGet:
 		after := r.URL.Query().Get("after")
 		var out []conductor.Message
@@ -293,7 +327,11 @@ func (f *Fake) sessionRoute(w http.ResponseWriter, r *http.Request, parts []stri
 		f.startTurn(s, firstNonEmpty(in.MessageID, f.id("prompt")), in.Message)
 		writeJSON(w, http.StatusOK, conductor.MessageReceipt{MessageID: in.MessageID, State: "sent"})
 	case action == "cancel":
-		s.status = "idle"
+		if s.status == "working" {
+			// Conductor records the session going idle, with no result for the cut-off turn.
+			f.agent(s, s.turnID, map[string]any{"type": "system", "subtype": "session_state_changed", "state": "idle"})
+		}
+		s.status, s.starting = "idle", false
 		writeJSON(w, http.StatusOK, map[string]any{})
 	case action == "rename":
 		var in struct {

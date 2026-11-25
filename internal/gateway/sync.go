@@ -233,7 +233,8 @@ func (h *Hub) fastPoll(ctx context.Context) error {
 		if !h.visibleLocked(th) {
 			continue
 		}
-		if h.dirty[id] || th.Status == "working" || len(th.Pending) > 0 {
+		// busy covers a turn Conductor has not started yet, while it still reports idle.
+		if h.dirty[id] || len(th.Pending) > 0 || th.busy() {
 			ids = append(ids, id)
 		}
 	}
@@ -255,7 +256,9 @@ func (h *Hub) fastPoll(ctx context.Context) error {
 			continue
 		}
 		changed := th.Status != status.Status
-		read := changed || status.Status == "working" || len(th.Pending) > 0 || h.open[id] != nil
+		// A busy thread is read even when Conductor still says idle: a quick turn can start and
+		// finish between two polls.
+		read := changed || status.Status == "working" || len(th.Pending) > 0 || h.open[id] != nil || th.busy()
 		th.Status = status.Status
 		th.StatusError = firstNonEmpty(status.ErrorMessage, status.LastError)
 		delete(h.dirty, id)
@@ -344,35 +347,45 @@ func (h *Hub) readNewMessages(ctx context.Context, id string) error {
 			held[m.ID] = true
 		}
 	}
-	th.Pending = arrivedRemoved(th.Pending, th.Messages)
+	th.settleArrivals()
 	h.publishLocked()
 	return nil
 }
 
-// arrivedRemoved drops the sends the transcript now shows. Conductor keeps the message id the
-// gateway sends; a prompt with the same text that arrived after the send counts too, in case
-// it does not.
-func arrivedRemoved(pending []Pending, messages []conductor.Message) []Pending {
-	if len(pending) == 0 {
-		return pending
+// settleArrivals drops the sends the transcript now shows, remembering which prompt each one
+// became. Conductor gives a prompt its own id, so a send is matched by its text, among prompts
+// that arrived after it was sent and that no other send has claimed.
+func (th *Thread) settleArrivals() {
+	if len(th.Pending) == 0 {
+		return
+	}
+	claimed := map[string]bool{}
+	for conductorID := range th.Aliases {
+		claimed[conductorID] = true
 	}
 	var prompts []transcript.UserMessage
-	for _, turn := range transcript.Parse(messages) {
-		if turn.User != nil {
+	for _, turn := range transcript.Parse(th.Messages) {
+		if turn.User != nil && !claimed[turn.User.MessageID] {
 			prompts = append(prompts, *turn.User)
 		}
 	}
-	used := make([]bool, len(prompts))
 	var kept []Pending
-	for _, p := range pending {
+	for _, p := range th.Pending {
 		sent := parseTime(p.At).Add(-time.Minute)
 		matched := false
 		for i, prompt := range prompts {
-			if used[i] {
+			if prompt.MessageID == "" {
 				continue
 			}
 			if prompt.MessageID == p.MessageID || (prompt.Text == p.Text && !parseTime(prompt.At).Before(sent)) {
-				used[i], matched = true, true
+				if prompt.MessageID != p.MessageID {
+					if th.Aliases == nil {
+						th.Aliases = map[string]string{}
+					}
+					th.Aliases[prompt.MessageID] = p.MessageID
+				}
+				prompts[i].MessageID = ""
+				matched = true
 				break
 			}
 		}
@@ -380,7 +393,7 @@ func arrivedRemoved(pending []Pending, messages []conductor.Message) []Pending {
 			kept = append(kept, p)
 		}
 	}
-	return kept
+	th.Pending = kept
 }
 
 // PollOnce runs one sweep and one fast poll. Tests drive the hub with it instead of Run.

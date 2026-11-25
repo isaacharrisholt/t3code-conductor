@@ -339,6 +339,14 @@ func (p *parser) applyClaude(payload object, m conductor.Message) bool {
 		p.endTurn(at, failure)
 		return true
 	}
+	// Conductor reports the session idle once a turn is over, which also ends a cancelled turn
+	// that never got a result.
+	if kind == "system" && payload["subtype"] == "session_state_changed" && payload["state"] == "idle" {
+		if t := p.current(); t.Ended == nil {
+			p.endTurn(at, "")
+		}
+		return true
+	}
 	return kind == "system" || kind == "stream_event"
 }
 

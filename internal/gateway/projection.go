@@ -27,6 +27,9 @@ type Thread struct {
 	VisitedAt string
 	// Set by Stop: queued messages wait until T3 resumes the queue.
 	QueueHeld bool
+	// T3's id for each prompt it sent, by the id Conductor gave the prompt. Conductor keeps
+	// its own id, and T3 keys the run it shows on its own.
+	Aliases map[string]string
 }
 
 type Pending struct {
@@ -180,6 +183,9 @@ func (th *Thread) runsOf() (preamble []transcript.Entry, runs []run) {
 			continue
 		}
 		user := *turn.User
+		if t3ID, ok := th.Aliases[user.MessageID]; ok {
+			user.MessageID = t3ID
+		}
 		// Run and item ids come from the prompt's id, so a repeated id gets a suffix; clients
 		// key the timeline by them.
 		if seen[user.MessageID] {
@@ -226,9 +232,16 @@ func (th *Thread) runStatus(r run, latest bool) string {
 		return "starting"
 	case th.Status == "error":
 		return "failed"
+	case time.Since(parseTime(r.user.At)) < turnStartWindow:
+		// Conductor reports a session idle for a moment after a prompt arrives, before the
+		// turn starts. A recent prompt with no end is a turn still starting.
+		return "starting"
 	}
 	return "completed"
 }
+
+// How long a prompt with no reply yet still counts as starting while Conductor says idle.
+const turnStartWindow = 2 * time.Minute
 
 func isActiveRun(status string) bool {
 	switch status {

@@ -141,7 +141,7 @@ func (h *Hub) markDirty(threadID string) {
 	h.poke()
 }
 
-// busy says Conductor has a turn for the thread: running, or sent and not yet started.
+// busy says Conductor has a turn for the thread: running, starting, or sent and not yet seen.
 func (th *Thread) busy() bool {
 	if th.Status == "working" {
 		return true
@@ -149,6 +149,12 @@ func (th *Thread) busy() bool {
 	for _, p := range th.Pending {
 		if !p.Queued {
 			return true
+		}
+	}
+	_, runs := th.runsOf()
+	for i := len(runs) - 1; i >= 0; i-- {
+		if !runs[i].queued {
+			return isActiveRun(runs[i].status)
 		}
 	}
 	return false
