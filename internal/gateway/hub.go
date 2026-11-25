@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -33,6 +34,12 @@ type Hub struct {
 	lsRemote func(ctx context.Context, remote string) ([]string, string, error)
 	// How often a workspace being prepared is checked on; tests shorten it.
 	setupInterval time.Duration
+	// Where uploads wait until their message goes to Conductor, and the key that signs upload
+	// and download links. See attachments.go.
+	uploadsDir string
+	urlKey     []byte
+	// Files Conductor holds, by the id T3 knows them by.
+	remoteFiles map[string]remoteFile
 
 	mu       sync.Mutex
 	projects map[string]conductor.Project
@@ -125,6 +132,9 @@ func NewHub(cfg config.Config, api *conductor.Client, store *Store, log *slog.Lo
 		configChanged:    func() {},
 		lsRemote:         lsRemote,
 		setupInterval:    fastInterval,
+		uploadsDir:       filepath.Join(filepath.Dir(store.path), "uploads"),
+		urlKey:           newURLKey(),
+		remoteFiles:      map[string]remoteFile{},
 		refs:             map[string]remoteRefs{},
 		projects:         map[string]conductor.Project{},
 		sections:         map[string]conductor.Section{},

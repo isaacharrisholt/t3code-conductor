@@ -74,6 +74,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/orchestration/threads/{threadId}/bounded", s.threadSnapshotHTTP("bounded"))
 	mux.HandleFunc("GET /api/orchestration/threads/{threadId}/history", s.threadSnapshotHTTP("history"))
 	mux.HandleFunc("GET /api/projects", s.projectsSnapshotHTTP)
+	// Signed links instead of the bearer token; see attachments.go.
+	mux.HandleFunc("POST /api/attachments/upload/{token}", s.hub.ServeUpload)
+	mux.HandleFunc("GET /api/assets/{token}/{name}", s.hub.ServeAsset)
 	mux.HandleFunc("POST /api/connect/link-proof", s.linkProof)
 	mux.HandleFunc("POST /api/connect/relay-config", s.relayConfig)
 	mux.HandleFunc("GET /api/connect/link-state", s.linkStateHandler)
@@ -95,8 +98,8 @@ func (s *Server) Handler() http.Handler {
 
 // cors lets the hosted app and T3 Code's other origins call the gateway. It answers every
 // request, as T3 Code's own server does, because the desktop app sends its preflights without an
-// Origin header. A wildcard is safe: every route but the descriptor needs a bearer token, so no
-// ambient credential is exposed.
+// Origin header. A wildcard is safe: every route but the descriptor needs a bearer token or a
+// signed link, so no ambient credential is exposed.
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -308,13 +311,10 @@ func (s *Server) rpcGroup(r *http.Request) *rpc.Group {
 			"workspace.taskFolder": func(context.Context, json.RawMessage) (any, error) {
 				return map[string]any{"taskFolder": nil}, nil
 			},
-			"assets.createUrl": func(_ context.Context, payload json.RawMessage) (any, error) {
-				var in struct {
-					Resource json.RawMessage `json:"resource"`
-				}
-				_ = json.Unmarshal(payload, &in)
-				return nil, rpc.Fail(map[string]any{"_tag": "AssetWorkspaceContextNotFoundError", "resource": in.Resource})
-			},
+			"assets.createUrl":              hub.CreateAssetURL,
+			"assets.persistChatAttachments": hub.PersistChatAttachments,
+			"attachments.createUploadUrl":   hub.CreateUploadURL,
+			"attachments.delete":            hub.DeleteAttachment,
 			"cloud.getRelayClientStatus": func(context.Context, json.RawMessage) (any, error) {
 				return s.connect.tunnel.relayClientStatus(), nil
 			},

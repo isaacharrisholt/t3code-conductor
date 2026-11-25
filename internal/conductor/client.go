@@ -317,9 +317,17 @@ func (c *Client) CreateSession(ctx context.Context, in CreateSessionInput) (Sess
 	return out, err
 }
 
-func (c *Client) SendMessage(ctx context.Context, sessionID, messageID, text string) (MessageReceipt, error) {
+// SendMessage sends a prompt, with the ids of files already uploaded to the session.
+func (c *Client) SendMessage(ctx context.Context, sessionID, messageID, text string, attachmentIDs []string) (MessageReceipt, error) {
 	var out MessageReceipt
-	body := map[string]string{"messageId": messageID, "message": text}
+	body := map[string]any{"messageId": messageID, "message": text}
+	if len(attachmentIDs) > 0 {
+		var refs []map[string]string
+		for _, id := range attachmentIDs {
+			refs = append(refs, map[string]string{"id": id})
+		}
+		body["attachments"] = refs
+	}
 	err := c.do(ctx, http.MethodPost, "/v0/sessions/"+url.PathEscape(sessionID)+"/messages", nil, body, &out)
 	return out, err
 }
@@ -369,4 +377,76 @@ func (c *Client) FavoriteModels(ctx context.Context) ([]FavoriteModel, error) {
 	}
 	err := c.do(ctx, http.MethodGet, "/v0/favorite-models", nil, nil, &out)
 	return out.FavoriteModels, err
+}
+
+type CreateAttachmentInput struct {
+	// The caller's id, so one id names the file in T3 and in Conductor.
+	AttachmentID string `json:"attachmentId,omitempty"`
+	Filename     string `json:"filename"`
+	ContentType  string `json:"contentType"`
+	ByteSize     int64  `json:"byteSize"`
+}
+
+type AttachmentUpload struct {
+	Attachment struct {
+		ID   string `json:"id"`
+		Path string `json:"path"`
+	} `json:"attachment"`
+	Upload struct {
+		URL     string            `json:"url"`
+		Headers map[string]string `json:"headers"`
+	} `json:"upload"`
+}
+
+// CreateAttachment allocates a file in a session. Its bytes go to the presigned URL it returns,
+// through UploadAttachment.
+func (c *Client) CreateAttachment(ctx context.Context, sessionID string, in CreateAttachmentInput) (AttachmentUpload, error) {
+	var out AttachmentUpload
+	err := c.do(ctx, http.MethodPost, "/v0/sessions/"+url.PathEscape(sessionID)+"/attachments", nil, in, &out)
+	return out, err
+}
+
+// UploadAttachment sends a file's bytes to the storage URL CreateAttachment gave. The URL is
+// presigned, so it carries no API key.
+func (c *Client) UploadAttachment(ctx context.Context, upload AttachmentUpload, body io.Reader, size int64) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, upload.Upload.URL, body)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = size
+	for k, v := range upload.Upload.Headers {
+		req.Header.Set(k, v)
+	}
+	res, err := (&http.Client{Timeout: 5 * time.Minute}).Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return &APIError{Message: fmt.Sprintf("Could not upload the attachment (%v).", err)}
+	}
+	defer res.Body.Close()
+	_, _ = io.Copy(io.Discard, res.Body)
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return &APIError{Status: res.StatusCode, Message: fmt.Sprintf("Conductor's storage refused the attachment (HTTP %d).", res.StatusCode)}
+	}
+	return nil
+}
+
+type Attachment struct {
+	Attachment struct {
+		ID          string  `json:"id"`
+		Path        string  `json:"path"`
+		ContentType *string `json:"contentType"`
+		ByteSize    *int64  `json:"byteSize"`
+	} `json:"attachment"`
+	Download struct {
+		// Presigned, and good for five minutes.
+		URL string `json:"url"`
+	} `json:"download"`
+}
+
+func (c *Client) GetAttachment(ctx context.Context, sessionID, attachmentID string) (Attachment, error) {
+	var out Attachment
+	err := c.do(ctx, http.MethodGet, "/v0/sessions/"+url.PathEscape(sessionID)+"/attachments/"+url.PathEscape(attachmentID), nil, nil, &out)
+	return out, err
 }

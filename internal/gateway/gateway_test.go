@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -825,5 +826,104 @@ func TestCheckoutRequestsAnswer(t *testing.T) {
 	c.subscribe("subscribeDeviceState", map[string]any{}).next()
 	if clones := c.subscribe("subscribeProjectClones", map[string]any{}).nextValue(); len(clones.([]any)) != 0 {
 		t.Fatalf("clones = %v", clones)
+	}
+}
+
+// A file T3 uploads waits in the gateway until its message goes out, then lives in Conductor's
+// session; T3 can show it at every step.
+func TestAttachmentsTravelWithTheirMessage(t *testing.T) {
+	e := newEnv(t)
+	c := e.connect()
+	image := []byte("\x89PNG\r\n\x1a\nnot really a png")
+	download := func(attachmentID string) []byte {
+		t.Helper()
+		exit := c.call("assets.createUrl", map[string]any{"resource": map[string]any{"_tag": "attachment", "attachmentId": attachmentID, "fileName": "shot.png"}})
+		if exit["_tag"] != "Success" {
+			t.Fatalf("createUrl = %s", mustJSON(exit))
+		}
+		// No bearer token: an <img> sends none.
+		res, err := http.Get(e.http.URL + exit["value"].(map[string]any)["relativeUrl"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, _ := io.ReadAll(res.Body)
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("download = %d %s", res.StatusCode, body)
+		}
+		return body
+	}
+
+	minted := c.call("attachments.createUploadUrl", map[string]any{"type": "image", "name": "shot.png", "mimeType": "image/png", "sizeBytes": len(image)})
+	if minted["_tag"] != "Success" {
+		t.Fatalf("createUploadUrl = %s", mustJSON(minted))
+	}
+	upload := minted["value"].(map[string]any)
+	id := upload["attachmentId"].(string)
+	res, err := http.Post(e.http.URL+upload["relativeUrl"].(string), "image/png", bytes.NewReader(image))
+	if err != nil || res.StatusCode != http.StatusNoContent {
+		t.Fatalf("upload = %v, %v", res, err)
+	}
+	if forged, _ := http.Post(e.http.URL+"/api/attachments/upload/"+strings.Repeat("a", 20)+".b", "image/png", bytes.NewReader(image)); forged.StatusCode != http.StatusForbidden {
+		t.Fatalf("forged upload = %d", forged.StatusCode)
+	}
+	if got := download(id); !bytes.Equal(got, image) {
+		t.Fatalf("held copy = %q", got)
+	}
+
+	// A message that is only a file.
+	exit := c.call("orchestration.dispatchCommand", map[string]any{
+		"type": "message.dispatch", "commandId": "cmd-file", "threadId": "sess-1", "messageId": "msg-file", "text": "",
+		"attachments":  []any{map[string]any{"type": "image", "id": id, "name": "shot.png", "mimeType": "image/png", "sizeBytes": len(image)}},
+		"dispatchMode": map[string]any{"type": "queue_after_active"}, "createdBy": "user", "creationSource": "web",
+		"createdAt": time.Now().UTC().Format(time.RFC3339),
+	})
+	if exit["_tag"] != "Success" {
+		t.Fatalf("dispatch = %s", mustJSON(exit))
+	}
+	if _, held := e.hub.readUpload(id); held {
+		t.Fatal("the gateway kept its copy after passing the file on")
+	}
+	e.poll()
+	projection := c.call("orchestration.getThreadProjection", map[string]any{"threadId": "sess-1"})["value"].(map[string]any)
+	var sent map[string]any
+	for _, m := range projection["messages"].([]any) {
+		if msg := m.(map[string]any); msg["role"] == "user" && len(msg["attachments"].([]any)) > 0 {
+			sent = msg
+		}
+	}
+	if sent == nil || sent["text"] != "" || sent["attachments"].([]any)[0].(map[string]any)["id"] != id {
+		t.Fatalf("sent message = %s", mustJSON(sent))
+	}
+	if got := download(id); !bytes.Equal(got, image) {
+		t.Fatalf("Conductor's copy = %q", got)
+	}
+
+	// A new thread's first message can carry files too: the session starts empty, takes the
+	// file, then the message.
+	second := c.call("attachments.createUploadUrl", map[string]any{"type": "file", "name": "notes.txt", "mimeType": "text/plain", "sizeBytes": 5})["value"].(map[string]any)
+	if res, err := http.Post(e.http.URL+second["relativeUrl"].(string), "text/plain", strings.NewReader("notes")); err != nil || res.StatusCode != http.StatusNoContent {
+		t.Fatalf("upload = %v, %v", res, err)
+	}
+	launched := c.call("orchestration.launchThread", map[string]any{
+		"commandId": "launch-file", "threadId": "thread-file", "projectId": "proj-1", "title": "Read my notes",
+		"modelSelection": map[string]any{"instanceId": "conductor-claude", "model": "opus-5-5-1m"},
+		"runtimeMode":    "full-access", "interactionMode": "default",
+		"workspaceStrategy": map[string]any{"type": "existing_worktree", "worktreePath": workspacePath("ws-1")},
+		"initialMessage": map[string]any{"messageId": "first-file", "text": "Read these", "attachments": []any{
+			map[string]any{"type": "file", "id": second["attachmentId"], "name": "notes.txt", "mimeType": "text/plain", "sizeBytes": 5}}},
+	})
+	if launched["_tag"] != "Success" {
+		t.Fatalf("launch = %s", mustJSON(launched))
+	}
+	e.poll()
+	first := c.call("orchestration.getThreadProjection", map[string]any{"threadId": "thread-file"})["value"].(map[string]any)["messages"].([]any)[0].(map[string]any)
+	if first["text"] != "Read these" || first["attachments"].([]any)[0].(map[string]any)["type"] != "file" {
+		t.Fatalf("first message = %s", mustJSON(first))
+	}
+
+	missing := c.call("assets.createUrl", map[string]any{"resource": map[string]any{"_tag": "attachment", "attachmentId": newUUID()}})
+	if missing["_tag"] != "Failure" || !strings.Contains(mustJSON(missing), "AssetAttachmentNotFoundError") {
+		t.Fatalf("unknown attachment = %s", mustJSON(missing))
 	}
 }

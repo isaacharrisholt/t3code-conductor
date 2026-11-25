@@ -7,6 +7,7 @@ package transcript
 
 import (
 	"encoding/json"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -26,9 +27,19 @@ const (
 
 type UserMessage struct {
 	// The id the gateway sent with the prompt when there is one, else Conductor's message id.
-	MessageID string
-	Text      string
-	At        string
+	MessageID   string
+	Text        string
+	At          string
+	Attachments []Attachment
+}
+
+// Attachment is a file sent with a prompt. Conductor keeps the bytes; ID fetches them.
+type Attachment struct {
+	ID       string
+	Name     string
+	MimeType string
+	// Zero when Conductor did not say.
+	Size int64
 }
 
 type Entry struct {
@@ -195,6 +206,9 @@ func textOf(v any) string {
 
 var userType = regexp.MustCompile(`(?i)^user`)
 
+// Prompt reads one message as a prompt; nil when it is anything else.
+func Prompt(m conductor.Message) *UserMessage { return promptOf(m) }
+
 func promptOf(m conductor.Message) *UserMessage {
 	if !userType.MatchString(m.Type) && m.Type != "human" {
 		return nil
@@ -220,14 +234,45 @@ func promptOf(m conductor.Message) *UserMessage {
 			text = textOf(inner)
 		}
 	}
-	if text == "" {
+	attachments := attachmentsOf(o["attachments"])
+	if text == "" && len(attachments) == 0 {
 		return nil
 	}
 	id := stringField(o, "id", "messageId")
 	if id == "" {
 		id = m.ID
 	}
-	return &UserMessage{MessageID: id, Text: text, At: m.ReceivedAt}
+	return &UserMessage{MessageID: id, Text: text, At: m.ReceivedAt, Attachments: attachments}
+}
+
+// attachmentsOf reads a prompt's files. Conductor names a file's id assetId; the other fields
+// are read under the names its API uses elsewhere too, since its message content is untyped.
+func attachmentsOf(v any) []Attachment {
+	list, _ := v.([]any)
+	var out []Attachment
+	for _, item := range list {
+		o, ok := item.(object)
+		if !ok {
+			continue
+		}
+		id := stringField(o, "assetId", "id", "attachmentId")
+		if id == "" {
+			continue
+		}
+		name := stringField(o, "filename", "fileName", "name")
+		if name == "" {
+			name = path.Base(stringField(o, "path"))
+		}
+		size := int64(0)
+		for _, k := range []string{"byteSize", "sizeBytes", "size"} {
+			if n, ok := o[k].(float64); ok && n > 0 {
+				size = int64(n)
+				break
+			}
+		}
+		out = append(out, Attachment{ID: id, Name: name, MimeType: stringField(o, "contentType", "mimeType", "mediaType"), Size: size})
+	}
+	return out
 }
 
 func rawPayloadOf(m conductor.Message) any {

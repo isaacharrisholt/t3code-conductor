@@ -36,9 +36,10 @@ type Thread struct {
 }
 
 type Pending struct {
-	MessageID string
-	Text      string
-	At        string
+	MessageID   string
+	Text        string
+	Attachments []transcript.Attachment
+	At          string
 	// Held by the gateway until the running turn ends; Conductor takes one turn at a time.
 	Queued bool
 }
@@ -207,7 +208,7 @@ func (th *Thread) runsOf() (preamble []transcript.Entry, runs []run) {
 		if seen[p.MessageID] {
 			continue
 		}
-		runs = append(runs, run{ordinal: len(runs) + 1, user: transcript.UserMessage{MessageID: p.MessageID, Text: p.Text, At: p.At}, pending: true, queued: p.Queued})
+		runs = append(runs, run{ordinal: len(runs) + 1, user: transcript.UserMessage{MessageID: p.MessageID, Text: p.Text, At: p.At, Attachments: p.Attachments}, pending: true, queued: p.Queued})
 	}
 	// The latest run is the last one Conductor was given; queued runs wait behind it.
 	latest := -1
@@ -320,16 +321,21 @@ func (th *Thread) Projection(projectID string) t3.ThreadProjection {
 		})
 		base := r.ordinal * turnOrdinalStride
 		text := r.user.Text
+		if len(r.user.Attachments) > 0 && text == promptText("", r.user.Attachments) {
+			// The gateway wrote this for a message that was only files.
+			text = ""
+		}
+		files := chatAttachments(r.user.Attachments)
 		p.Messages = append(p.Messages, t3.Message{
 			CreatedBy: "user", CreationSource: "provider", ID: r.user.MessageID, ThreadID: id,
-			RunID: t3.Ptr(rid), Role: "user", Text: text, Attachments: []any{},
+			RunID: t3.Ptr(rid), Role: "user", Text: text, Attachments: files,
 			CreatedAt: r.user.At, UpdatedAt: r.user.At,
 		})
 		p.TurnItems = append(p.TurnItems, t3.TurnItem{
 			ID: "user:" + r.user.MessageID, ThreadID: id, RunID: t3.Ptr(rid), Ordinal: base,
 			Status: "completed", StartedAt: t3.Ptr(r.user.At), CompletedAt: t3.Ptr(r.user.At), UpdatedAt: r.user.At,
 			Type: "user_message", CreatedBy: "user", CreationSource: "provider", MessageID: r.user.MessageID,
-			InputIntent: "turn_start", Text: t3.Ptr(text), Attachments: &[]any{},
+			InputIntent: "turn_start", Text: t3.Ptr(text), Attachments: &files,
 		})
 		for j, e := range r.entries {
 			addEntry(&p, id, t3.Ptr(rid), base+j+1, e, running)

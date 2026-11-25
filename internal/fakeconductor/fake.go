@@ -6,6 +6,7 @@ package fakeconductor
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -27,9 +28,22 @@ type Fake struct {
 	workspaces map[string]*conductor.Workspace
 	sessions   map[string]*session
 	nextID     int
+	// Session attachments by id, and the bytes uploaded to their presigned URLs.
+	files map[string]*file
 	// Calls by method and path, for tests.
 	Calls []string
 }
+
+type file struct {
+	sessionID, name, contentType string
+	size                         int64
+	data                         []byte
+	uploaded                     bool
+}
+
+// storagePath stands in for the presigned storage URLs Conductor hands out. Like those, it
+// takes no API key.
+const storagePath = "/_storage/"
 
 type session struct {
 	conductor.Session
@@ -45,7 +59,7 @@ type session struct {
 func New() *Fake {
 	// Every Conductor account has a Pinned section, empty or not.
 	pinned := conductor.Section{ID: "00000000-0000-4000-8000-000000000001", Name: "Pinned", Kind: "pinned", WorkspaceIDs: []string{}}
-	return &Fake{Now: time.Now, workspaces: map[string]*conductor.Workspace{}, sessions: map[string]*session{}, sections: []conductor.Section{pinned}}
+	return &Fake{Now: time.Now, workspaces: map[string]*conductor.Workspace{}, sessions: map[string]*session{}, sections: []conductor.Section{pinned}, files: map[string]*file{}}
 }
 
 func (f *Fake) stamp() string { return f.Now().UTC().Format("2006-01-02T15:04:05.000Z") }
@@ -150,12 +164,24 @@ func (f *Fake) appendMessage(s *session, kind string, content any) {
 
 // appendPrompt records a prompt as real Conductor does: under an id of its own, whatever id
 // the caller sent, with the text in `message`.
-func (f *Fake) appendPrompt(s *session, text string) string {
+func (f *Fake) appendPrompt(s *session, text string, attachmentIDs []string) string {
 	turnID := f.id("turn")
-	f.appendMessage(s, "userMessage", map[string]any{
+	content := map[string]any{
 		"eventId": f.id("event"), "type": "userMessage", "id": turnID, "deliveryAttemptId": turnID, "turnId": turnID,
 		"message": text, "state": "sent", "senderApiKeyName": "T3 Code",
-	})
+	}
+	if len(attachmentIDs) > 0 {
+		var attachments []map[string]any
+		for _, id := range attachmentIDs {
+			a := f.files[id]
+			attachments = append(attachments, map[string]any{
+				"assetId": id, "filename": a.name, "contentType": a.contentType, "byteSize": a.size,
+				"path": ".context/attachments/" + a.name,
+			})
+		}
+		content["attachments"] = attachments
+	}
+	f.appendMessage(s, "userMessage", content)
 	return turnID
 }
 
@@ -199,7 +225,7 @@ func (f *Fake) AddSession(id, workspaceID, name string, prompts ...string) {
 	s := &session{Session: conductor.Session{ID: id, Name: name, Model: "opus-5-5-1m", Effort: "high"}, workspaceID: workspaceID, status: "idle"}
 	f.sessions[id] = s
 	for _, prompt := range prompts {
-		f.appendAnswer(s, f.appendPrompt(s, prompt), prompt)
+		f.appendAnswer(s, f.appendPrompt(s, prompt, nil), prompt)
 	}
 }
 
@@ -226,8 +252,8 @@ func (f *Fake) Finish(sessionID string) {
 }
 
 // startTurn takes a prompt. The caller's message id is ignored, as real Conductor ignores it.
-func (f *Fake) startTurn(s *session, _ string, text string) {
-	s.turnID = f.appendPrompt(s, text)
+func (f *Fake) startTurn(s *session, _ string, text string, attachmentIDs ...string) {
+	s.turnID = f.appendPrompt(s, text, attachmentIDs)
 	s.status, s.starting = "working", true
 	if f.ReplyAfter > 0 {
 		id := s.ID
@@ -239,6 +265,10 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.Calls = append(f.Calls, r.Method+" "+r.URL.Path)
 	f.mu.Unlock()
+	if id, ok := strings.CutPrefix(r.URL.Path, storagePath); ok {
+		f.storage(w, r, id)
+		return
+	}
 	if r.Header.Get("Authorization") != "Bearer test-key" {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"userMessage": "Invalid API key."})
 		return
@@ -354,6 +384,31 @@ func (f *Fake) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, conductor.CreatedWorkspace{WorkspaceID: wsID, SessionID: s.ID})
 }
 
+// storage serves the presigned upload and download URLs.
+func (f *Fake) storage(w http.ResponseWriter, r *http.Request, id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a := f.files[id]
+	if a == nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	switch r.Method {
+	case http.MethodPut:
+		data, _ := io.ReadAll(r.Body)
+		if int64(len(data)) != a.size {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		a.data, a.uploaded = data, true
+	case http.MethodGet:
+		w.Header().Set("Content-Type", a.contentType)
+		_, _ = w.Write(a.data)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
 func (f *Fake) createSession(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		WorkspaceID string `json:"workspaceId"`
@@ -409,16 +464,47 @@ func (f *Fake) sessionRoute(w http.ResponseWriter, r *http.Request, parts []stri
 		writePage(w, r, out)
 	case action == "messages":
 		var in struct {
-			MessageID string `json:"messageId"`
-			Message   string `json:"message"`
+			MessageID   string `json:"messageId"`
+			Message     string `json:"message"`
+			Attachments []struct {
+				ID string `json:"id"`
+			} `json:"attachments"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		if s.status == "working" {
 			writeJSON(w, http.StatusConflict, map[string]string{"userMessage": "The agent is still working."})
 			return
 		}
-		f.startTurn(s, firstNonEmpty(in.MessageID, f.id("prompt")), in.Message)
+		var ids []string
+		for _, a := range in.Attachments {
+			if file := f.files[a.ID]; file == nil || file.sessionID != s.ID || !file.uploaded {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"userMessage": "Attachment " + a.ID + " was not uploaded to this session."})
+				return
+			}
+			ids = append(ids, a.ID)
+		}
+		f.startTurn(s, firstNonEmpty(in.MessageID, f.id("prompt")), in.Message, ids...)
 		writeJSON(w, http.StatusOK, conductor.MessageReceipt{MessageID: in.MessageID, State: "sent"})
+	case action == "attachments" && r.Method == http.MethodPost:
+		var in conductor.CreateAttachmentInput
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		id := firstNonEmpty(in.AttachmentID, f.id("attachment"))
+		f.files[id] = &file{sessionID: s.ID, name: in.Filename, contentType: in.ContentType, size: in.ByteSize}
+		var out conductor.AttachmentUpload
+		out.Attachment.ID, out.Attachment.Path = id, ".context/attachments/"+in.Filename
+		out.Upload.URL = "http://" + r.Host + storagePath + id
+		out.Upload.Headers = map[string]string{"Content-Type": in.ContentType}
+		writeJSON(w, http.StatusOK, out)
+	case len(parts) == 5 && parts[3] == "attachments" && r.Method == http.MethodGet:
+		a := f.files[parts[4]]
+		if a == nil || a.sessionID != s.ID || !a.uploaded {
+			writeJSON(w, http.StatusNotFound, map[string]string{"userMessage": "No such attachment."})
+			return
+		}
+		var out conductor.Attachment
+		out.Attachment.ID, out.Attachment.ContentType, out.Attachment.ByteSize = parts[4], &a.contentType, &a.size
+		out.Download.URL = "http://" + r.Host + storagePath + parts[4]
+		writeJSON(w, http.StatusOK, out)
 	case action == "cancel":
 		if s.status == "working" {
 			// Conductor records the session going idle, with no result for the cut-off turn.

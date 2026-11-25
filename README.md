@@ -116,7 +116,12 @@ the same repository over SSH.
 - Threads, history (prompts, answers, reasoning, commands, file edits, other tools) and live turns,
   polled every few seconds.
 - Sending, queueing while a turn runs (editable and cancellable until it sends), interrupting.
+- Images and files attached to messages, including a new thread's first one. The server holds an
+  upload until its message is sent, then hands it to Conductor, which puts it in the workspace
+  for the agent. Attachments are a Conductor preview feature; an account without it gets
+  Conductor's refusal when sending. Unsent uploads are dropped after a week.
 - New threads in a new or existing workspace, on any Conductor model, with effort and fast mode.
+  While Conductor prepares a new workspace, the thread shows its setup.
 - Settling and unsettling, renaming, read state.
 - Pins. A workspace in Conductor's Pinned section shows its threads pinned, and pinning a thread
   in T3 pins its workspace in Conductor. Pins keep Conductor's order; T3 cannot reorder them.
@@ -127,7 +132,8 @@ the same repository over SSH.
 
 T3 Code greys out what this server does not back. Conductor's API has no diffs, files,
 terminals, branch pushes or approvals, so the changes panel, file browser, terminal and git
-actions stay empty. A session keeps the model it started with. Sessions cannot be deleted,
+actions stay empty; the branch shows, with a clean working tree. Conductor's preview URLs and
+workspace sleep have no place in T3 to go. A session keeps the model it started with. Sessions cannot be deleted,
 forked, rolled back or snoozed. A thread whose workspace was archived more than two days ago
 drops out of T3's settled list, which keeps the server from reading the thousands an automated
 agent can leave behind. Settings that configure T3's own server (providers, worktrees,

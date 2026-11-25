@@ -164,3 +164,19 @@ func TestOutputBeforeAnyPrompt(t *testing.T) {
 		t.Fatalf("turns = %+v", turns)
 	}
 }
+
+func TestPromptAttachments(t *testing.T) {
+	b := &builder{}
+	turns := Parse([]conductor.Message{
+		b.msg("userMessage", map[string]any{"id": "p1", "message": "What is this?", "attachments": []any{
+			map[string]any{"assetId": "a1", "filename": "shot.png", "contentType": "image/png", "byteSize": 2048},
+			map[string]any{"assetId": "a2", "path": ".context/attachments/notes.txt"},
+			map[string]any{"filename": "no-id.txt"},
+		}}),
+	})
+	got := turns[0].User.Attachments
+	want := []Attachment{{ID: "a1", Name: "shot.png", MimeType: "image/png", Size: 2048}, {ID: "a2", Name: "notes.txt"}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("attachments = %+v, want %+v", got, want)
+	}
+}

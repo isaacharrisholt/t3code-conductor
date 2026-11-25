@@ -21,14 +21,16 @@ func failure(tag string, fields map[string]any) error {
 }
 
 type command struct {
-	Type      string  `json:"type"`
-	CommandID string  `json:"commandId"`
-	ThreadID  string  `json:"threadId"`
-	MessageID string  `json:"messageId"`
-	RunID     string  `json:"runId"`
-	Text      string  `json:"text"`
-	Title     *string `json:"title"`
-	VisitedAt string  `json:"visitedAt"`
+	Type      string `json:"type"`
+	CommandID string `json:"commandId"`
+	ThreadID  string `json:"threadId"`
+	MessageID string `json:"messageId"`
+	RunID     string `json:"runId"`
+	Text      string `json:"text"`
+	// Files T3 uploaded for the message.
+	Attachments []attachmentRef `json:"attachments"`
+	Title       *string         `json:"title"`
+	VisitedAt   string          `json:"visitedAt"`
 	// Stop holds the queue until the person resumes it.
 	HoldQueue bool `json:"holdQueue"`
 }
@@ -174,9 +176,10 @@ func (th *Thread) removePending(messageID string) {
 // send posts a message, or queues it while a turn runs. The thread shows it as a run at once;
 // a refused send is undone so the client keeps the draft.
 func (h *Hub) send(ctx context.Context, c command) error {
-	if strings.TrimSpace(c.Text) == "" {
+	if strings.TrimSpace(c.Text) == "" && len(c.Attachments) == 0 {
 		return dispatchError(c, "Conductor needs some text to send.")
 	}
+	files := filesOf(c.Attachments)
 	h.mu.Lock()
 	th, ok := h.threads[c.ThreadID]
 	if !ok {
@@ -184,14 +187,14 @@ func (h *Hub) send(ctx context.Context, c command) error {
 		return dispatchError(c, "This Conductor session is not available.")
 	}
 	queued := th.busy() || th.QueueHeld
-	th.Pending = append(th.Pending, Pending{MessageID: c.MessageID, Text: c.Text, At: h.nowString(), Queued: queued})
+	th.Pending = append(th.Pending, Pending{MessageID: c.MessageID, Text: c.Text, Attachments: files, At: h.nowString(), Queued: queued})
 	h.publishLocked()
 	h.mu.Unlock()
 	if queued {
 		h.markDirty(c.ThreadID)
 		return nil
 	}
-	if _, err := h.api.SendMessage(ctx, c.ThreadID, c.MessageID, c.Text); err != nil {
+	if err := h.deliver(ctx, c.ThreadID, c.MessageID, c.Text, files); err != nil {
 		h.update(c.ThreadID, func(th *Thread) { th.removePending(c.MessageID) })
 		return err
 	}
@@ -256,10 +259,10 @@ func (h *Hub) sendQueued(ctx context.Context, threadID string) {
 	}
 	next.Queued = false
 	next.At = h.nowString()
-	messageID, text := next.MessageID, next.Text
+	messageID, text, files := next.MessageID, next.Text, next.Attachments
 	h.publishLocked()
 	h.mu.Unlock()
-	if _, err := h.api.SendMessage(ctx, threadID, messageID, text); err != nil {
+	if err := h.deliver(ctx, threadID, messageID, text, files); err != nil {
 		h.log.Warn("could not send a queued message", "thread", threadID, "error", err)
 		var apiErr *conductor.APIError
 		passing := !errors.As(err, &apiErr) || apiErr.Status == 0 || apiErr.Status == 429 || apiErr.Status >= 500
@@ -296,6 +299,9 @@ func (h *Hub) editQueued(c command, drop bool) error {
 			th.removePending(messageID)
 		} else {
 			p.Text = c.Text
+			if c.Attachments != nil {
+				p.Attachments = filesOf(c.Attachments)
+			}
 		}
 		h.publishLocked()
 		return nil
@@ -389,8 +395,9 @@ type launchInput struct {
 		Branch       string `json:"branch"`
 	} `json:"workspaceStrategy"`
 	InitialMessage *struct {
-		MessageID string `json:"messageId"`
-		Text      string `json:"text"`
+		MessageID   string          `json:"messageId"`
+		Text        string          `json:"text"`
+		Attachments []attachmentRef `json:"attachments"`
 	} `json:"initialMessage"`
 }
 
@@ -406,7 +413,7 @@ func (h *Hub) Launch(ctx context.Context, payload json.RawMessage) (any, error) 
 			"commandId": in.CommandID, "projectId": in.ProjectID, "message": message,
 		})
 	}
-	if in.InitialMessage == nil || strings.TrimSpace(in.InitialMessage.Text) == "" {
+	if in.InitialMessage == nil || (strings.TrimSpace(in.InitialMessage.Text) == "" && len(in.InitialMessage.Attachments) == 0) {
 		return nil, refuse("Conductor starts a session with a message. Type one first.")
 	}
 	messageID := in.InitialMessage.MessageID
@@ -476,14 +483,23 @@ func (h *Hub) Launch(ctx context.Context, payload json.RawMessage) (any, error) 
 		}
 		workspace.ProjectID = firstNonEmpty(workspace.ProjectID, in.ProjectID)
 	}
-	session, err := h.api.CreateSession(ctx, conductor.CreateSessionInput{
-		WorkspaceID: workspace.ID, SessionID: in.ThreadID, Name: in.Title,
-		MessageID: messageID, Message: in.InitialMessage.Text, ModelChoice: choice,
-	})
+	// Conductor takes files only into a session that exists, so a first message with files
+	// follows the session instead of starting it.
+	files := filesOf(in.InitialMessage.Attachments)
+	create := conductor.CreateSessionInput{WorkspaceID: workspace.ID, SessionID: in.ThreadID, Name: in.Title, ModelChoice: choice}
+	if len(files) == 0 {
+		create.MessageID, create.Message = messageID, in.InitialMessage.Text
+	}
+	session, err := h.api.CreateSession(ctx, create)
 	if err != nil {
 		return nil, refuse(conductorMessage(err))
 	}
 	sessionID := session.ID
+	if len(files) > 0 {
+		if err := h.deliver(ctx, sessionID, messageID, in.InitialMessage.Text, files); err != nil {
+			return nil, refuse(conductorMessage(err))
+		}
+	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -501,7 +517,7 @@ func (h *Hub) Launch(ctx context.Context, payload json.RawMessage) (any, error) 
 		Session:   session,
 		Workspace: h.workspaces[workspace.ID],
 		Messages:  []conductor.Message{},
-		Pending:   []Pending{{MessageID: messageID, Text: in.InitialMessage.Text, At: h.nowString()}},
+		Pending:   []Pending{{MessageID: messageID, Text: in.InitialMessage.Text, Attachments: files, At: h.nowString()}},
 	}
 	h.threads[sessionID] = th
 	h.localGen++

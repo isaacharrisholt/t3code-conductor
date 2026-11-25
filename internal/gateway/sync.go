@@ -53,6 +53,9 @@ func (h *Hub) sweepLoop(ctx context.Context) {
 				delay = fastInterval
 			default:
 				sweeps++
+				if sweeps%projectsEvery == 0 {
+					h.pruneUploads()
+				}
 			}
 		}
 		select {
@@ -445,6 +448,7 @@ func (h *Hub) readNewMessages(ctx context.Context, id string) error {
 	if th.Messages == nil {
 		th.Messages = []conductor.Message{}
 	}
+	h.noteRemoteFilesLocked(id, messages)
 	// Two reads can overlap, such as a client opening a thread during a poll.
 	held := make(map[string]bool, len(th.Messages))
 	for _, m := range th.Messages {
@@ -486,7 +490,7 @@ func (th *Thread) settleArrivals() {
 			if prompt.MessageID == "" {
 				continue
 			}
-			if prompt.MessageID == p.MessageID || (prompt.Text == p.Text && !parseTime(prompt.At).Before(sent)) {
+			if prompt.MessageID == p.MessageID || (prompt.Text == promptText(p.Text, p.Attachments) && !parseTime(prompt.At).Before(sent)) {
 				if prompt.MessageID != p.MessageID {
 					if th.Aliases == nil {
 						th.Aliases = map[string]string{}
