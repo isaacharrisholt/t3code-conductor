@@ -38,6 +38,8 @@ type Workspace struct {
 	CreatedAt      string `json:"createdAt"`
 	DeepLink       string `json:"deepLink"`
 	LastActivityAt string `json:"lastActivityAt"`
+	// The member who created the workspace, as /me gives their id.
+	CreatorID string `json:"creatorId"`
 	// While Conductor prepares the workspace: building_snapshot | preparing | setting_up | updating.
 	LifecycleStep string `json:"lifecycleStep,omitempty"`
 }
@@ -220,6 +222,18 @@ func walkPages[T any](ctx context.Context, c *Client, path string, query url.Val
 	return all, nil
 }
 
+// Me is the member the API key belongs to.
+type Me struct {
+	UserID string `json:"userId"`
+}
+
+// Me reads who the API key belongs to. Unlike the rest of the API, it is not under /v0.
+func (c *Client) Me(ctx context.Context) (Me, error) {
+	var out Me
+	err := c.do(ctx, http.MethodGet, "/me", nil, nil, &out)
+	return out, err
+}
+
 func (c *Client) ListProjects(ctx context.Context) ([]Project, error) {
 	return walkPages[Project](ctx, c, "/v0/projects", nil)
 }
@@ -232,6 +246,8 @@ type WorkspaceQuery struct {
 	// Only workspaces whose last activity is at or after this time.
 	Since           time.Time
 	IncludeArchived bool
+	// Only workspaces this member created.
+	Creator string
 }
 
 func (c *Client) ListWorkspaces(ctx context.Context, opts WorkspaceQuery) ([]Workspace, error) {
@@ -241,6 +257,9 @@ func (c *Client) ListWorkspaces(ctx context.Context, opts WorkspaceQuery) ([]Wor
 	}
 	if opts.IncludeArchived {
 		q.Set("includeArchived", "true")
+	}
+	if opts.Creator != "" {
+		q.Set("creator", opts.Creator)
 	}
 	return walkPages[Workspace](ctx, c, "/v0/workspaces", q)
 }

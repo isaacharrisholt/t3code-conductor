@@ -1049,3 +1049,20 @@ func TestWorkspacesFindTheirProjects(t *testing.T) {
 		t.Fatalf("workspaces read alone %d times over two sweeps, want once each", reads)
 	}
 }
+
+func TestOnlyYourOwnWorkspacesShow(t *testing.T) {
+	e := newEnv(t)
+	e.fake.AddWorkspace("ws-teammate", "proj-1", "their-fix")
+	e.fake.AddSession("sess-teammate", "ws-teammate", "Their fix", "Fix their thing")
+	e.fake.SetCreator("ws-teammate", "user-2")
+	e.poll()
+	c := e.connect()
+	var shown []string
+	for _, th := range c.subscribe("orchestration.subscribeShell", map[string]any{}).next()["snapshot"].(map[string]any)["threads"].([]any) {
+		shown = append(shown, th.(map[string]any)["id"].(string))
+	}
+	sort.Strings(shown)
+	if want := []string{"sess-1", "sess-archie"}; !slices.Equal(shown, want) {
+		t.Fatalf("threads = %v, want %v", shown, want)
+	}
+}

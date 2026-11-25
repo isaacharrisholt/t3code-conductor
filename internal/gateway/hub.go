@@ -44,6 +44,8 @@ type Hub struct {
 	loading map[string]*transcriptLoad
 	// Projects of workspaces that had to be read alone to learn them; see placeWorkspaces.
 	workspaceProjects map[string]string
+	// The Conductor member the API key belongs to, read once. Only their workspaces show.
+	userID string
 
 	mu       sync.Mutex
 	projects map[string]conductor.Project

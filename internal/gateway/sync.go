@@ -137,6 +137,25 @@ func (h *Hub) problemLocked() string {
 	return firstNonEmpty(h.problems["sweep"], h.problems["poll"])
 }
 
+// me is the id of the member the API key belongs to. An account sees every workspace in its
+// organisation, teammates' included; the sweep lists only the member's own.
+func (h *Hub) me(ctx context.Context) (string, error) {
+	h.mu.Lock()
+	userID := h.userID
+	h.mu.Unlock()
+	if userID != "" {
+		return userID, nil
+	}
+	me, err := h.api.Me(ctx)
+	if err != nil {
+		return "", err
+	}
+	h.mu.Lock()
+	h.userID = me.UserID
+	h.mu.Unlock()
+	return me.UserID, nil
+}
+
 // sweep reads recent workspaces and the sessions of those that moved. Lists read before a
 // change T3 made (a settle, rename or launch) are stale, so they are dropped and the sweep runs
 // again on the next tick.
@@ -144,6 +163,10 @@ func (h *Hub) sweep(ctx context.Context) error {
 	h.mu.Lock()
 	gen := h.localGen
 	h.mu.Unlock()
+	userID, err := h.me(ctx)
+	if err != nil {
+		return err
+	}
 	projects, err := h.api.ListProjects(ctx)
 	if err != nil {
 		return err
@@ -152,12 +175,12 @@ func (h *Hub) sweep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	workspaces, err := h.api.ListWorkspaces(ctx, conductor.WorkspaceQuery{})
+	workspaces, err := h.api.ListWorkspaces(ctx, conductor.WorkspaceQuery{Creator: userID})
 	if err != nil {
 		return err
 	}
 	// Recently archived workspaces too: their sessions show as settled, and can be unsettled.
-	archived, err := h.api.ListWorkspaces(ctx, conductor.WorkspaceQuery{Since: h.now().Add(-archivedWindow), IncludeArchived: true})
+	archived, err := h.api.ListWorkspaces(ctx, conductor.WorkspaceQuery{Since: h.now().Add(-archivedWindow), IncludeArchived: true, Creator: userID})
 	if err != nil {
 		return err
 	}

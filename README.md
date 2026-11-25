@@ -7,7 +7,7 @@ or patched.
 
 | T3 Code     | Conductor                                                              |
 | ----------- | ---------------------------------------------------------------------- |
-| environment | your Conductor account                                                 |
+| environment | your Conductor account; only workspaces you created show              |
 | project     | a Conductor project; it groups with your local checkout of the same repo |
 | thread      | a session                                                              |
 | worktree    | the session's workspace                                                |

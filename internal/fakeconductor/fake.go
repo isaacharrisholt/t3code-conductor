@@ -56,6 +56,10 @@ type session struct {
 	starting bool
 }
 
+// UserID is the member the fake's API key belongs to. Workspaces are theirs unless
+// SetCreator says otherwise.
+const UserID = "user-1"
+
 func New() *Fake {
 	// Every Conductor account has a Pinned section, empty or not.
 	pinned := conductor.Section{ID: "00000000-0000-4000-8000-000000000001", Name: "Pinned", Kind: "pinned", WorkspaceIDs: []string{}}
@@ -127,7 +131,14 @@ func (f *Fake) AddWorkspace(id, projectID, name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	now := f.stamp()
-	f.workspaces[id] = &conductor.Workspace{ID: id, ProjectID: projectID, Name: name, State: "ready", RepoURL: f.remoteOf(projectID), CreatedAt: now, LastActivityAt: now}
+	f.workspaces[id] = &conductor.Workspace{ID: id, ProjectID: projectID, Name: name, State: "ready", RepoURL: f.remoteOf(projectID), CreatedAt: now, LastActivityAt: now, CreatorID: UserID}
+}
+
+// SetCreator gives a workspace to another member, as a teammate's would be.
+func (f *Fake) SetCreator(workspaceID, userID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.workspaces[workspaceID].CreatorID = userID
 }
 
 // remoteOf is a project's git remote, which Conductor gives each of its workspaces as repoUrl.
@@ -287,6 +298,8 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/me":
+		writeJSON(w, http.StatusOK, map[string]string{"userId": UserID, "authMethod": "api-key"})
 	case r.Method == http.MethodGet && r.URL.Path == "/v0/projects":
 		writePage(w, r, f.projects)
 	case r.Method == http.MethodGet && r.URL.Path == "/v0/sections":
@@ -361,12 +374,16 @@ func (f *Fake) sortedSessions() []*session {
 func (f *Fake) listWorkspaces(r *http.Request) []conductor.Workspace {
 	includeArchived := r.URL.Query().Get("includeArchived") == "true"
 	since, _ := time.Parse(time.RFC3339, r.URL.Query().Get("since"))
+	creator := r.URL.Query().Get("creator")
 	var out []conductor.Workspace
 	for _, w := range f.workspaces {
 		if w.State == "archived" && !includeArchived {
 			continue
 		}
 		if last, _ := time.Parse(time.RFC3339Nano, w.LastActivityAt); last.Before(since) {
+			continue
+		}
+		if creator != "" && w.CreatorID != creator {
 			continue
 		}
 		// Conductor's workspace list leaves the project out; reading one workspace gives it.
@@ -388,7 +405,7 @@ func (f *Fake) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	wsID := f.id("workspace")
 	now := f.stamp()
 	// Conductor prepares a new workspace's machine before it is ready; see advanceSetup.
-	f.workspaces[wsID] = &conductor.Workspace{ID: wsID, ProjectID: in.ProjectID, Name: "new-workspace-" + wsID, State: "initializing", LifecycleStep: "preparing", RepoURL: f.remoteOf(in.ProjectID), CreatedAt: now, LastActivityAt: now}
+	f.workspaces[wsID] = &conductor.Workspace{ID: wsID, ProjectID: in.ProjectID, Name: "new-workspace-" + wsID, State: "initializing", LifecycleStep: "preparing", RepoURL: f.remoteOf(in.ProjectID), CreatedAt: now, LastActivityAt: now, CreatorID: UserID}
 	s := &session{Session: conductor.Session{ID: f.id("session"), Name: "New session", Model: in.Model}, workspaceID: wsID, status: "idle"}
 	f.sessions[s.ID] = s
 	if in.Message != "" {
