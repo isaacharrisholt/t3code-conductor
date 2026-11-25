@@ -215,7 +215,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	s.log.Info("paired a client", "label", label)
 	if s.onPaired != nil {
 		// The code is spent; offer a fresh one for the next device.
-		s.onPaired(s.PairingLink(originOf(r, s.listen)))
+		s.onPaired(s.PairingLink(s.origin(r)))
 	}
 	writeJSON(w, http.StatusOK, t3.AccessToken{
 		AccessToken: token, IssuedTokenType: accessTokenType, TokenType: "Bearer",
@@ -223,10 +223,16 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func originOf(r *http.Request, listen string) string {
+// origin is where the client that made r reaches the gateway. A proxy in front, such as
+// Tailscale Funnel, changes the scheme and host the gateway sees, so the public URL wins when
+// one is set.
+func (s *Server) origin(r *http.Request) string {
+	if s.hub.cfg.PublicURL != "" {
+		return s.hub.cfg.PublicURL
+	}
 	host := r.Host
 	if host == "" {
-		host = listen
+		host = s.listen
 	}
 	return "http://" + host
 }

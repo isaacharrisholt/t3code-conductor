@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,9 @@ type Config struct {
 	APIURL string `toml:"api_url"`
 	// Address the gateway listens on. Loopback by default; a tailnet address lets phones pair.
 	Listen string `toml:"listen"`
+	// Where clients reach the gateway when a proxy sits in front of it, such as
+	// https://host.tailnet.ts.net:8443 behind Tailscale Funnel. Pairing links use it.
+	PublicURL string `toml:"public_url"`
 	// The environment's name in T3 Code.
 	Label string `toml:"label"`
 	// Sessions matching any rule never reach T3 Code.
@@ -101,6 +105,9 @@ func Load(path string) (Config, error) {
 			return Config{}, fmt.Errorf("%s: hide rule %d sets nothing, so it would hide every session", path, i+1)
 		}
 	}
+	if err := c.SetPublicURL(c.PublicURL); err != nil {
+		return Config{}, fmt.Errorf("%s: %w", path, err)
+	}
 	if key := os.Getenv("CONDUCTOR_API_KEY"); key != "" {
 		c.APIKey = key
 	}
@@ -117,4 +124,20 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("no Conductor API key: set api_key in %s or CONDUCTOR_API_KEY", path)
 	}
 	return c, nil
+}
+
+// SetPublicURL checks and sets the public URL. Pairing links are this URL plus a path, so it
+// must be a bare origin: a scheme and host, with no path.
+func (c *Config) SetPublicURL(raw string) error {
+	if raw == "" {
+		c.PublicURL = ""
+		return nil
+	}
+	u, err := url.Parse(strings.TrimSuffix(raw, "/"))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("public_url %q must look like https://host:port, with no path", raw)
+	}
+	c.PublicURL = u.String()
+	return nil
 }

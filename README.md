@@ -75,6 +75,17 @@ clients stay paired across restarts.
 It listens on `127.0.0.1:3780`. To pair your phone, set `listen` to an address the phone can reach,
 such as your tailnet IP, and keep it off public networks. Pairing links are the only way in.
 
+To reach it from anywhere, put an HTTPS proxy in front of it and set `public_url` to the address
+clients use, so pairing links point there. With Tailscale Funnel:
+
+```sh
+tailscale funnel --bg --https=8443 http://127.0.0.1:3780
+t3code-conductor --public-url https://my-machine.my-tailnet.ts.net:8443
+```
+
+Anyone who can reach it can try a pairing code, so only do this while the codes are the only way
+in: each is 12 random characters, works once and lasts 15 minutes.
+
 New threads: in a project's new-thread draft, choose **Conductor** under **Run on**. **New
 worktree** creates a Conductor workspace from the branch you pick, and **Current checkout** one
 from the default branch. **Previous worktree** starts another session in an existing workspace,

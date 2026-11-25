@@ -6,6 +6,10 @@ api_key = ""
 # Where T3 Code connects. Loopback by default; use a tailnet address to pair a phone.
 # listen = "127.0.0.1:3780"
 
+# Where clients reach the server when an HTTPS proxy such as Tailscale Funnel sits in front of it.
+# Pairing links use it.
+# public_url = "https://my-machine.my-tailnet.ts.net:8443"
+
 # The environment's name in T3 Code.
 # label = "Conductor"
 

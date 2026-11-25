@@ -38,6 +38,7 @@ func run() error {
 	configPath := flag.String("config", filepath.Join(dir, "config.toml"), "config file")
 	statePath := flag.String("state", filepath.Join(dir, "state.json"), "where paired clients and read state are kept")
 	listen := flag.String("listen", "", "address to listen on, overriding the config")
+	publicURL := flag.String("public-url", "", "where clients reach the gateway through a proxy, overriding the config")
 	verbose := flag.Bool("verbose", false, "log every Conductor and client call")
 	version := flag.Bool("version", false, "print the version and exit")
 	flag.Usage = func() {
@@ -72,6 +73,11 @@ func run() error {
 	if *listen != "" {
 		cfg.Listen = *listen
 	}
+	if *publicURL != "" {
+		if err := cfg.SetPublicURL(*publicURL); err != nil {
+			return err
+		}
+	}
 	store, err := gateway.OpenStore(*statePath)
 	if err != nil {
 		return fmt.Errorf("opening %s: %w", *statePath, err)
@@ -99,7 +105,10 @@ func run() error {
 		_ = httpServer.Shutdown(shutdown)
 	}()
 
-	origin := "http://" + listener.Addr().String()
+	origin := cfg.PublicURL
+	if origin == "" {
+		origin = "http://" + listener.Addr().String()
+	}
 	log.Info("serving Conductor to T3 Code", "address", origin, "label", cfg.Label, "hideRules", len(cfg.Hide))
 	printLink(server.PairingLink(origin))
 	if err := httpServer.Serve(listener); !errors.Is(err, http.ErrServerClosed) {

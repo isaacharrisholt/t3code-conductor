@@ -42,13 +42,25 @@ func TestLoadRefusesMistakes(t *testing.T) {
 		return path
 	}
 	for body, want := range map[string]string{
-		"api_key = \"k\"\n[[hide]]\n":                      "sets nothing",
-		"api_key = \"k\"\n[[hide]]\ntitle_prefx = \"x\"\n": "unknown setting",
-		"listen = \"127.0.0.1:1\"\n":                       "no Conductor API key",
+		"api_key = \"k\"\n[[hide]]\n":                        "sets nothing",
+		"api_key = \"k\"\n[[hide]]\ntitle_prefx = \"x\"\n":   "unknown setting",
+		"listen = \"127.0.0.1:1\"\n":                         "no Conductor API key",
+		"api_key = \"k\"\npublic_url = \"acer:8443\"\n":      "public_url",
+		"api_key = \"k\"\npublic_url = \"https://a/pair\"\n": "public_url",
 	} {
 		_, err := Load(write(body))
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("Load(%q) error = %v, want %q", body, err, want)
 		}
+	}
+}
+
+func TestPublicURLDropsTrailingSlash(t *testing.T) {
+	var c Config
+	if err := c.SetPublicURL("https://acer.example.ts.net:8443/"); err != nil {
+		t.Fatal(err)
+	}
+	if c.PublicURL != "https://acer.example.ts.net:8443" {
+		t.Errorf("PublicURL = %q", c.PublicURL)
 	}
 }

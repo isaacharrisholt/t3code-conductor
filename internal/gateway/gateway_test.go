@@ -311,6 +311,19 @@ func itemTypes(projection map[string]any) []string {
 	return types
 }
 
+// Behind a proxy such as Tailscale Funnel, the scheme and host a request arrives with are not
+// the ones clients use, so the next pairing link must come from the public URL.
+func TestPairingLinksUseThePublicURL(t *testing.T) {
+	e := newEnv(t)
+	e.hub.cfg.PublicURL = "https://acer.example.ts.net:8443"
+	var offered string
+	e.server.onPaired = func(link string) { offered = link }
+	e.pair()
+	if !strings.HasPrefix(offered, "https://acer.example.ts.net:8443/pair#token=") {
+		t.Fatalf("offered %q", offered)
+	}
+}
+
 func TestSessionStateAndConfigMatchContracts(t *testing.T) {
 	e := newEnv(t)
 	req, _ := http.NewRequest(http.MethodGet, e.http.URL+"/api/auth/session", nil)
