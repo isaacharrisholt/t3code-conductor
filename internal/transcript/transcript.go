@@ -1,0 +1,496 @@
+// Package transcript turns a Conductor session's messages into turns.
+//
+// Conductor leaves message `content` untyped: prompts are `userMessage` envelopes and agent
+// output wraps the agent's native event (Claude SDK or Codex) in `rawPayload`. Only known
+// fields are read, so a format change degrades to missing rows, never a broken thread.
+package transcript
+
+import (
+	"encoding/json"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/isaacharrisholt/t3code-conductor/internal/conductor"
+)
+
+type Kind string
+
+const (
+	Assistant Kind = "assistant"
+	Reasoning Kind = "reasoning"
+	Tool      Kind = "tool"
+	Error     Kind = "error"
+)
+
+type UserMessage struct {
+	// The id the gateway sent with the prompt when there is one, else Conductor's message id.
+	MessageID string
+	Text      string
+	At        string
+}
+
+type Entry struct {
+	Kind Kind
+	ID   string
+	// Assistant or reasoning text, or an error message.
+	Text string
+	At   string
+
+	// Tool calls only.
+	Name        string
+	Input       any
+	Output      string
+	Failed      bool
+	Done        bool
+	CompletedAt string
+}
+
+type Ended struct {
+	At string
+	// Empty when the turn succeeded.
+	Failure string
+}
+
+type Turn struct {
+	// Nil for agent output that arrived before any prompt in the transcript.
+	User    *UserMessage
+	Entries []Entry
+	Ended   *Ended
+}
+
+type object = map[string]any
+
+// Parse reads messages in session order into turns.
+func Parse(messages []conductor.Message) []Turn {
+	p := &parser{}
+	for _, m := range bySessionIndex(messages) {
+		if user := promptOf(m); user != nil {
+			p.turns = append(p.turns, &Turn{User: user})
+		} else {
+			p.applyAgentMessage(m)
+		}
+	}
+	turns := make([]Turn, len(p.turns))
+	for i, t := range p.turns {
+		turns[i] = *t
+	}
+	return turns
+}
+
+func bySessionIndex(messages []conductor.Message) []conductor.Message {
+	ordered := append([]conductor.Message(nil), messages...)
+	sort.SliceStable(ordered, func(a, b int) bool { return ordered[a].SessionIndex < ordered[b].SessionIndex })
+	return ordered
+}
+
+type parser struct {
+	turns []*Turn
+}
+
+func (p *parser) current() *Turn {
+	if len(p.turns) == 0 {
+		p.turns = append(p.turns, &Turn{})
+	}
+	return p.turns[len(p.turns)-1]
+}
+
+func (p *parser) upsert(e Entry) {
+	t := p.current()
+	for i := range t.Entries {
+		if t.Entries[i].ID == e.ID {
+			t.Entries[i] = e
+			return
+		}
+	}
+	t.Entries = append(t.Entries, e)
+}
+
+func (p *parser) findTool(id string) *Entry {
+	for i := len(p.turns) - 1; i >= 0; i-- {
+		for j := range p.turns[i].Entries {
+			e := &p.turns[i].Entries[j]
+			if e.Kind == Tool && e.ID == id {
+				return e
+			}
+		}
+	}
+	return nil
+}
+
+func (p *parser) completeTool(id, output string, failed bool, at string) {
+	e := p.findTool(id)
+	if e == nil {
+		return
+	}
+	if output != "" {
+		e.Output = output
+	}
+	e.Failed = failed
+	e.Done = true
+	e.CompletedAt = at
+}
+
+func (p *parser) endTurn(at, failure string) {
+	p.current().Ended = &Ended{At: at, Failure: failure}
+}
+
+func decode(raw json.RawMessage) any {
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		return nil
+	}
+	return parseMaybeJSON(v)
+}
+
+func parseMaybeJSON(v any) any {
+	s, ok := v.(string)
+	if !ok {
+		return v
+	}
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+		return v
+	}
+	var parsed any
+	if json.Unmarshal([]byte(trimmed), &parsed) != nil {
+		return v
+	}
+	return parsed
+}
+
+func stringField(o object, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := o[k].(string); ok && strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// textOf reads text from a string, a list of `{type: "text", text}` blocks, or a nested `content`.
+func textOf(v any) string {
+	switch value := v.(type) {
+	case string:
+		return value
+	case []any:
+		var parts []string
+		for _, part := range value {
+			if text := textOf(part); text != "" {
+				parts = append(parts, text)
+			}
+		}
+		return strings.Join(parts, "\n")
+	case object:
+		if text, ok := value["text"].(string); ok {
+			return text
+		}
+		if content, ok := value["content"]; ok {
+			return textOf(content)
+		}
+	}
+	return ""
+}
+
+var userType = regexp.MustCompile(`(?i)^user`)
+
+func promptOf(m conductor.Message) *UserMessage {
+	if !userType.MatchString(m.Type) && m.Type != "human" {
+		return nil
+	}
+	content := decode(m.Content)
+	if s, ok := content.(string); ok {
+		return &UserMessage{MessageID: m.ID, Text: s, At: m.ReceivedAt}
+	}
+	o, ok := content.(object)
+	// Claude's tool results are "user" SDK messages; they are agent output.
+	if !ok {
+		return nil
+	}
+	if _, raw := o["rawPayload"]; raw {
+		return nil
+	}
+	text := stringField(o, "text", "message", "prompt")
+	if text == "" {
+		text = textOf(o["content"])
+	}
+	if text == "" {
+		if inner, ok := o["message"].(object); ok {
+			text = textOf(inner)
+		}
+	}
+	if text == "" {
+		return nil
+	}
+	id := stringField(o, "id", "messageId")
+	if id == "" {
+		id = m.ID
+	}
+	return &UserMessage{MessageID: id, Text: text, At: m.ReceivedAt}
+}
+
+func rawPayloadOf(m conductor.Message) any {
+	content := decode(m.Content)
+	if o, ok := content.(object); ok {
+		if raw, ok := o["rawPayload"]; ok {
+			return parseMaybeJSON(raw)
+		}
+	}
+	return content
+}
+
+var nonProseType = regexp.MustCompile(`(?i)tool|reasoning|system`)
+
+func (p *parser) applyAgentMessage(m conductor.Message) {
+	payload := rawPayloadOf(m)
+	if o, ok := payload.(object); ok {
+		if p.applyClaude(o, m) || p.applyCodex(o, m) {
+			return
+		}
+	}
+	// Reasoning and tool rows from unknown agents carry no prose worth showing.
+	if nonProseType.MatchString(m.Type) {
+		return
+	}
+	source := payload
+	if o, ok := payload.(object); ok {
+		if inner, ok := o["message"]; ok {
+			source = inner
+		}
+	}
+	if text := textOf(source); strings.TrimSpace(text) != "" {
+		p.upsert(Entry{Kind: Assistant, ID: m.ID, Text: text, At: m.ReceivedAt})
+	}
+}
+
+// applyClaude reads Claude Agent SDK messages: assistant, user (tool results), result, system.
+func (p *parser) applyClaude(payload object, m conductor.Message) bool {
+	kind, _ := payload["type"].(string)
+	at := m.ReceivedAt
+	// Subagent output: its parent Agent tool row already shows, and its result carries the answer.
+	if parent, _ := payload["parent_tool_use_id"].(string); parent != "" {
+		return true
+	}
+	message, hasMessage := payload["message"].(object)
+	switch {
+	case kind == "assistant" && hasMessage:
+		blocks, _ := message["content"].([]any)
+		for i, raw := range blocks {
+			block, ok := raw.(object)
+			if !ok {
+				continue
+			}
+			id := m.ID + ":" + strconv.Itoa(i)
+			switch block["type"] {
+			case "text":
+				if text, _ := block["text"].(string); strings.TrimSpace(text) != "" {
+					p.upsert(Entry{Kind: Assistant, ID: id, Text: text, At: at})
+				}
+			case "thinking":
+				if text, _ := block["thinking"].(string); strings.TrimSpace(text) != "" {
+					p.upsert(Entry{Kind: Reasoning, ID: id, Text: text, At: at})
+				}
+			case "tool_use":
+				toolID, _ := block["id"].(string)
+				if toolID == "" {
+					toolID = id
+				}
+				name, _ := block["name"].(string)
+				if name == "" {
+					name = "Tool"
+				}
+				p.upsert(Entry{Kind: Tool, ID: toolID, Name: name, Input: block["input"], At: at})
+			}
+		}
+		return true
+	case kind == "user" && hasMessage:
+		blocks, _ := message["content"].([]any)
+		for _, raw := range blocks {
+			block, ok := raw.(object)
+			if !ok || block["type"] != "tool_result" {
+				continue
+			}
+			toolID, _ := block["tool_use_id"].(string)
+			if toolID == "" {
+				continue
+			}
+			isError, _ := block["is_error"].(bool)
+			p.completeTool(toolID, textOf(block["content"]), isError, at)
+		}
+		return true
+	case kind == "result":
+		subtype, _ := payload["subtype"].(string)
+		isError, _ := payload["is_error"].(bool)
+		failure := ""
+		if isError || strings.HasPrefix(subtype, "error") {
+			failure = stringField(payload, "result", "error")
+			if errs, ok := payload["errors"].([]any); ok && failure == "" && len(errs) > 0 {
+				parts := make([]string, len(errs))
+				for i, e := range errs {
+					parts[i] = textOf(e)
+				}
+				failure = strings.Join(parts, "; ")
+			}
+			if failure == "" {
+				failure = "The agent's turn failed."
+			}
+		}
+		p.endTurn(at, failure)
+		return true
+	}
+	return kind == "system" || kind == "stream_event"
+}
+
+var codexToolNames = map[string]string{
+	"command_execution": "Bash",
+	"commandExecution":  "Bash",
+	"file_change":       "Edit",
+	"fileChange":        "Edit",
+	"web_search":        "WebSearch",
+	"webSearch":         "WebSearch",
+	"mcp_tool_call":     "MCP",
+	"mcpToolCall":       "MCP",
+	"todo_list":         "TodoWrite",
+}
+
+var (
+	codexItemPhase     = regexp.MustCompile(`item[./](started|updated|completed)$`)
+	codexTurnCompleted = regexp.MustCompile(`^turn[./]completed$`)
+	codexTurnFailed    = regexp.MustCompile(`^turn[./]failed$`)
+	codexLifecycle     = regexp.MustCompile(`^(thread|turn)[./]`)
+)
+
+// applyCodex reads Codex events from `codex exec --json` (`item.completed`, `turn.failed`, ...)
+// or the app-server protocol (`item/completed` with `params.item`), optionally wrapped in
+// `{event}`.
+func (p *parser) applyCodex(payload object, m conductor.Message) bool {
+	event := payload
+	if inner, ok := payload["event"].(object); ok {
+		event = inner
+	}
+	params := event
+	if inner, ok := event["params"].(object); ok {
+		params = inner
+	}
+	kind := stringField(event, "type", "method")
+	if kind == "" {
+		return false
+	}
+	if phase := codexItemPhase.FindStringSubmatch(kind); phase != nil {
+		if item, ok := params["item"].(object); ok {
+			p.applyCodexItem(item, phase[1], m)
+			return true
+		}
+	}
+	if codexTurnCompleted.MatchString(kind) {
+		p.endTurn(m.ReceivedAt, "")
+		return true
+	}
+	if codexTurnFailed.MatchString(kind) {
+		failure := "The agent's turn failed."
+		if e, ok := params["error"].(object); ok {
+			if message := stringField(e, "message"); message != "" {
+				failure = message
+			}
+		}
+		p.endTurn(m.ReceivedAt, failure)
+		return true
+	}
+	// Top-level errors are transient notices such as "Reconnecting... 1/5"; a real failure
+	// ends the turn with turn.failed.
+	return kind == "error" || codexLifecycle.MatchString(kind)
+}
+
+func (p *parser) applyCodexItem(item object, phase string, m conductor.Message) {
+	at := m.ReceivedAt
+	itemType, _ := item["type"].(string)
+	id := m.ID + ":item"
+	if itemID, ok := item["id"].(string); ok {
+		id = "codex:" + itemID
+	}
+	firstOf := func(keys ...string) any {
+		for _, k := range keys {
+			if v, ok := item[k]; ok && v != nil {
+				return v
+			}
+		}
+		return nil
+	}
+	switch itemType {
+	case "agent_message", "agentMessage":
+		if text := textOf(firstOf("text", "content")); strings.TrimSpace(text) != "" {
+			p.upsert(Entry{Kind: Assistant, ID: id, Text: text, At: at})
+		}
+		return
+	case "reasoning":
+		if text := textOf(firstOf("text", "summary", "content")); strings.TrimSpace(text) != "" {
+			p.upsert(Entry{Kind: Reasoning, ID: id, Text: text, At: at})
+		}
+		return
+	case "error":
+		if text := stringField(item, "message", "text"); text != "" {
+			p.upsert(Entry{Kind: Error, ID: id, Text: text, At: at})
+		}
+		return
+	}
+	name, ok := codexToolNames[itemType]
+	if !ok {
+		return
+	}
+	status, _ := item["status"].(string)
+	done := phase == "completed" || status == "completed" || status == "failed" || status == "declined"
+	failed := status == "failed"
+	if code, ok := firstOf("exit_code", "exitCode").(float64); ok && code != 0 {
+		failed = true
+	}
+	existing := p.findTool(id)
+	if strings.HasPrefix(itemType, "mcp") {
+		server, tool := stringField(item, "server"), stringField(item, "tool")
+		switch {
+		case server != "" && tool != "":
+			// Named like Claude's MCP tools.
+			name = "mcp__" + server + "__" + tool
+		case tool != "":
+			name = tool
+		}
+	}
+	var input any
+	switch name {
+	case "Bash":
+		input = object{"command": stringField(item, "command")}
+	case "WebSearch":
+		input = object{"query": stringField(item, "query")}
+	case "Edit":
+		changes := item["changes"]
+		if changes == nil {
+			changes = []any{}
+		}
+		input = object{"changes": changes}
+	default:
+		input = firstOf("arguments", "items")
+		if input == nil {
+			input = item
+		}
+	}
+	entry := Entry{
+		Kind:   Tool,
+		ID:     id,
+		Name:   name,
+		Input:  input,
+		Output: stringField(item, "aggregated_output", "aggregatedOutput", "output"),
+		Failed: failed,
+		Done:   done,
+		At:     at,
+	}
+	if existing != nil {
+		entry.At = existing.At
+		if entry.Output == "" {
+			entry.Output = existing.Output
+		}
+	}
+	if done {
+		entry.CompletedAt = at
+	}
+	p.upsert(entry)
+}

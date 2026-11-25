@@ -1,0 +1,5 @@
+/t3code-conductor
+/dist/
+# T3 Code keeps this project's worktrees and dev state here.
+/.t3/
+/tools/node_modules/

@@ -1,0 +1,121 @@
+# t3code-conductor
+
+A small server that lets [T3 Code](https://github.com/pingdotgg/t3code) run threads on
+[Conductor](https://conductor.build). It speaks T3 Code's environment protocol, so T3 Code's own
+desktop, web and mobile apps pair with it like any other T3 server. Nothing in T3 Code is forked
+or patched.
+
+| T3 Code     | Conductor                                                              |
+| ----------- | ---------------------------------------------------------------------- |
+| environment | your Conductor account                                                 |
+| project     | a Conductor project; it groups with your local checkout of the same repo |
+| thread      | a session                                                              |
+| worktree    | the session's workspace                                                |
+| settle      | archive the session, and the workspace once all its sessions are settled |
+
+Conductor holds the data. The server keeps only paired clients, read state and a few session
+ids in a small JSON file.
+
+## Install
+
+With [mise](https://mise.jdx.dev):
+
+```sh
+GOPRIVATE=github.com/isaacharrisholt mise use -g go:github.com/isaacharrisholt/t3code-conductor@latest
+```
+
+Or with Go 1.27+: `go install github.com/isaacharrisholt/t3code-conductor@latest`. The repository is
+private, so Go needs `GOPRIVATE` and git access to it either way.
+
+## Configure
+
+The config lives at `~/.config/t3code-conductor/config.toml` (or `$XDG_CONFIG_HOME`). Copy
+[`config.example.toml`](config.example.toml) there and add an API key from
+[app.conductor.build/home/api-keys](https://app.conductor.build/home/api-keys).
+`CONDUCTOR_API_KEY` works instead of `api_key`.
+
+### Hiding sessions
+
+Hide rules keep sessions out of T3 Code entirely, such as the ones an automated agent works in.
+A session is hidden when any rule matches it, and a rule matches when every field it sets
+matches. Matching ignores case.
+
+```toml
+# Everything in the "Archie" section.
+[[hide]]
+section = "Archie"
+
+# Everything in any section.
+[[hide]]
+section = "*"
+
+# Sessions whose title starts with "[bot]".
+[[hide]]
+title_prefix = "[bot]"
+
+# Workspaces whose name starts with "nightly-", but only inside a section.
+[[hide]]
+section = "*"
+workspace_prefix = "nightly-"
+```
+
+## Run
+
+```sh
+t3code-conductor
+```
+
+It prints a pairing link. In T3 Code, open **Settings → Environments → Add environment** and paste
+the whole link. Each link works once; the server prints a new one after every pairing. Paired
+clients stay paired across restarts.
+
+It listens on `127.0.0.1:3780`. To pair your phone, set `listen` to an address the phone can reach,
+such as your tailnet IP, and keep it off public networks. Pairing links are the only way in.
+
+New threads: in a project's new-thread draft, choose **Conductor** under **Run on**. **New
+worktree** creates a Conductor workspace from the branch you pick, and **Current checkout** one
+from the default branch. **Previous worktree** starts another session in an existing workspace,
+reopening it if it was archived. Branches come from `git ls-remote` on your machine, so the
+picker needs read access to the repository.
+
+## What works
+
+- Threads, history (prompts, answers, reasoning, commands, file edits, other tools) and live turns,
+  polled every few seconds.
+- Sending, queueing while a turn runs (editable and cancellable until it sends), interrupting.
+- New threads in a new or existing workspace, on any Conductor model, with effort and fast mode.
+- Settling and unsettling, renaming, read state.
+
+## What doesn't
+
+T3 Code greys out what this server does not back. Conductor's API has no diffs, files,
+terminals, branch pushes or approvals, so the changes panel, file browser, terminal and git
+actions stay empty. A session keeps the model it started with. Sessions cannot be deleted,
+forked, rolled back or snoozed.
+
+## T3 Code versions
+
+T3 Code's clients check the server's wire contracts. `contracts/` holds them as of one T3 Code
+release (see `contracts/methods.json`), and the tests check every frame the server sends
+against them. When T3 Code changes its protocol, move the pin:
+
+```sh
+git clone --branch <tag> https://github.com/pingdotgg/t3code ../t3code-<tag>
+(cd ../t3code-<tag> && vp i)
+node tools/dump-contracts.ts ../t3code-<tag> <tag>
+mise exec -- go test ./...
+```
+
+Then fix what fails.
+
+## Development
+
+```sh
+mise exec -- go test ./...
+mise exec -- go run ./tools/fakeconductor &          # an in-memory Conductor with sample data
+CONDUCTOR_API_KEY=test-key CONDUCTOR_API_URL=http://127.0.0.1:3790 mise exec -- go run . --verbose
+```
+
+## Licence
+
+MIT. `contracts/` is derived from T3 Code's MIT-licensed contracts (Copyright (c) T3 Tools Inc.).

@@ -1,0 +1,166 @@
+package transcript
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+
+	"github.com/isaacharrisholt/t3code-conductor/internal/conductor"
+)
+
+type builder struct{ n int }
+
+func (b *builder) msg(kind string, content any) conductor.Message {
+	b.n++
+	raw, _ := json.Marshal(content)
+	return conductor.Message{
+		ID:           fmt.Sprintf("m%d", b.n),
+		SessionID:    "s1",
+		SessionIndex: b.n,
+		Type:         kind,
+		Content:      raw,
+		ReceivedAt:   fmt.Sprintf("2026-10-21T10:00:%02d.000Z", b.n),
+	}
+}
+
+func (b *builder) agent(raw any) conductor.Message {
+	return b.msg("agent", map[string]any{"rawPayload": raw})
+}
+
+func kinds(entries []Entry) []Kind {
+	out := make([]Kind, len(entries))
+	for i, e := range entries {
+		out[i] = e.Kind
+	}
+	return out
+}
+
+func TestClaudeTurn(t *testing.T) {
+	b := &builder{}
+	turns := Parse([]conductor.Message{
+		b.msg("userMessage", map[string]any{"id": "t3-message-1", "text": "Fix the build"}),
+		b.agent(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{
+			map[string]any{"type": "thinking", "thinking": "Check the logs first."},
+			map[string]any{"type": "tool_use", "id": "tool-1", "name": "Bash", "input": map[string]any{"command": "make"}},
+		}}}),
+		b.agent(map[string]any{"type": "user", "message": map[string]any{"content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "tool-1", "content": []any{map[string]any{"type": "text", "text": "ok"}}},
+		}}}),
+		b.agent(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "Fixed."}}}}),
+		b.agent(map[string]any{"type": "result", "subtype": "success", "is_error": false}),
+	})
+	if len(turns) != 1 {
+		t.Fatalf("turns = %d", len(turns))
+	}
+	turn := turns[0]
+	if turn.User.MessageID != "t3-message-1" || turn.User.Text != "Fix the build" {
+		t.Fatalf("user = %+v", turn.User)
+	}
+	if turn.Ended == nil || turn.Ended.Failure != "" {
+		t.Fatalf("ended = %+v", turn.Ended)
+	}
+	if got := fmt.Sprint(kinds(turn.Entries)); got != "[reasoning tool assistant]" {
+		t.Fatalf("kinds = %s", got)
+	}
+	tool := turn.Entries[1]
+	if tool.Name != "Bash" || tool.Output != "ok" || !tool.Done || tool.Failed {
+		t.Fatalf("tool = %+v", tool)
+	}
+}
+
+func TestJSONEncodedPayloadsAndFailedClaudeTurn(t *testing.T) {
+	b := &builder{}
+	turns := Parse([]conductor.Message{
+		b.msg("userMessage", `{"id":"p1","message":"Deploy"}`),
+		b.msg("agent", map[string]any{"rawPayload": `{"type":"result","subtype":"error_during_execution","errors":["Out of credits"]}`}),
+	})
+	if turns[0].User.Text != "Deploy" || turns[0].Ended.Failure != "Out of credits" {
+		t.Fatalf("turn = %+v ended = %+v", turns[0].User, turns[0].Ended)
+	}
+}
+
+func TestCodexItemsMergeAndTurnCompletes(t *testing.T) {
+	b := &builder{}
+	turns := Parse([]conductor.Message{
+		b.msg("userMessage", map[string]any{"id": "p1", "text": "Run tests"}),
+		b.agent(map[string]any{"event": map[string]any{"type": "item.started", "item": map[string]any{
+			"id": "c1", "type": "command_execution", "command": "go test", "status": "in_progress"}}}),
+		b.agent(map[string]any{"event": map[string]any{"type": "item.completed", "item": map[string]any{
+			"id": "c1", "type": "command_execution", "command": "go test", "aggregated_output": "1 failed", "exit_code": 1, "status": "completed"}}}),
+		b.agent(map[string]any{"event": map[string]any{"type": "item.completed", "item": map[string]any{
+			"id": "a1", "type": "agent_message", "text": "One test fails."}}}),
+		b.agent(map[string]any{"event": map[string]any{"type": "turn.completed"}}),
+	})
+	entries := turns[0].Entries
+	if len(entries) != 2 {
+		t.Fatalf("entries = %+v", entries)
+	}
+	if e := entries[0]; e.Name != "Bash" || e.Output != "1 failed" || !e.Failed || !e.Done || e.At != "2026-10-21T10:00:02.000Z" {
+		t.Fatalf("tool = %+v", e)
+	}
+	if e := entries[1]; e.Kind != Assistant || e.Text != "One test fails." {
+		t.Fatalf("assistant = %+v", e)
+	}
+	if turns[0].Ended == nil || turns[0].Ended.Failure != "" {
+		t.Fatalf("ended = %+v", turns[0].Ended)
+	}
+}
+
+func TestSubagentOutputStaysInsideItsAgentTool(t *testing.T) {
+	b := &builder{}
+	turns := Parse([]conductor.Message{
+		b.msg("userMessage", map[string]any{"id": "p1", "text": "Research it"}),
+		b.agent(map[string]any{"type": "assistant", "parent_tool_use_id": nil, "message": map[string]any{"content": []any{
+			map[string]any{"type": "tool_use", "id": "agent-1", "name": "Agent", "input": map[string]any{"prompt": "Look"}}}}}),
+		b.agent(map[string]any{"type": "assistant", "parent_tool_use_id": "agent-1", "message": map[string]any{"content": []any{
+			map[string]any{"type": "text", "text": "Looking around."}}}}),
+		b.agent(map[string]any{"type": "user", "parent_tool_use_id": nil, "message": map[string]any{"content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "agent-1", "content": "Found"}}}}),
+	})
+	entries := turns[0].Entries
+	if len(entries) != 1 || entries[0].ID != "agent-1" || entries[0].Output != "Found" || !entries[0].Done {
+		t.Fatalf("entries = %+v", entries)
+	}
+}
+
+func TestCodexMCPNamesAndTransientErrors(t *testing.T) {
+	b := &builder{}
+	turns := Parse([]conductor.Message{
+		b.msg("userMessage", map[string]any{"id": "p1", "text": "Look it up"}),
+		b.agent(map[string]any{"type": "error", "message": "Reconnecting... 1/5"}),
+		b.agent(map[string]any{"event": map[string]any{"type": "item.completed", "item": map[string]any{
+			"id": "c1", "type": "mcp_tool_call", "server": "linear", "tool": "get_issue", "arguments": map[string]any{"id": "LIN-1"}, "status": "completed"}}}),
+		b.agent(map[string]any{"event": map[string]any{"type": "turn.completed"}}),
+	})
+	entries := turns[0].Entries
+	if len(entries) != 1 || entries[0].Name != "mcp__linear__get_issue" || !entries[0].Done {
+		t.Fatalf("entries = %+v", entries)
+	}
+}
+
+func TestToolResultTypedAsUserIsNotAPrompt(t *testing.T) {
+	b := &builder{}
+	turns := Parse([]conductor.Message{
+		b.msg("userMessage", map[string]any{"id": "p1", "text": "Run it"}),
+		b.agent(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{
+			map[string]any{"type": "tool_use", "id": "tool-2", "name": "Bash", "input": map[string]any{}}}}}),
+		// Conductor may type a wrapped Claude tool result as a user message.
+		b.msg("user", map[string]any{"rawPayload": map[string]any{"type": "user", "message": map[string]any{"content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "tool-2", "content": "ok"}}}}}),
+	})
+	if len(turns) != 1 || len(turns[0].Entries) != 1 || turns[0].Entries[0].Output != "ok" {
+		t.Fatalf("turns = %+v", turns)
+	}
+}
+
+func TestOutputBeforeAnyPrompt(t *testing.T) {
+	b := &builder{}
+	turns := Parse([]conductor.Message{
+		b.agent(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "Workspace ready."}}}}),
+		b.msg("system", map[string]any{"kind": "checkpoint"}),
+		b.msg("userMessage", map[string]any{"id": "p1", "text": "Hi"}),
+	})
+	if len(turns) != 2 || turns[0].User != nil || turns[0].Entries[0].Text != "Workspace ready." || turns[1].User.Text != "Hi" {
+		t.Fatalf("turns = %+v", turns)
+	}
+}

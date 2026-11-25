@@ -1,0 +1,343 @@
+// Package fakeconductor is an in-memory Conductor API for tests and local trials. It speaks
+// the parts of the API the gateway uses, and its agent answers each prompt in Claude Agent SDK
+// format.
+package fakeconductor
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/isaacharrisholt/t3code-conductor/internal/conductor"
+)
+
+type Fake struct {
+	// How long the agent takes to answer. Zero leaves turns running until Finish.
+	ReplyAfter time.Duration
+	Now        func() time.Time
+
+	mu         sync.Mutex
+	projects   []conductor.Project
+	sections   []conductor.Section
+	workspaces map[string]*conductor.Workspace
+	sessions   map[string]*session
+	nextID     int
+	// Calls by method and path, for tests.
+	Calls []string
+}
+
+type session struct {
+	conductor.Session
+	workspaceID string
+	status      string
+	messages    []conductor.Message
+}
+
+func New() *Fake {
+	return &Fake{Now: time.Now, workspaces: map[string]*conductor.Workspace{}, sessions: map[string]*session{}}
+}
+
+func (f *Fake) stamp() string { return f.Now().UTC().Format("2006-01-02T15:04:05.000Z") }
+
+func (f *Fake) id(prefix string) string {
+	f.nextID++
+	return fmt.Sprintf("%s-%d", prefix, f.nextID)
+}
+
+func (f *Fake) AddProject(id, name, remote string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.projects = append(f.projects, conductor.Project{ID: id, Name: name, GitRemote: remote})
+}
+
+func (f *Fake) AddSection(name string, workspaceIDs ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sections = append(f.sections, conductor.Section{ID: f.id("section"), Name: name, WorkspaceIDs: workspaceIDs})
+}
+
+func (f *Fake) AddWorkspace(id, projectID, name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := f.stamp()
+	f.workspaces[id] = &conductor.Workspace{ID: id, ProjectID: projectID, Name: name, State: "ready", RepoURL: "", CreatedAt: now, LastActivityAt: now}
+}
+
+// AddSession adds a session whose transcript already holds each prompt with an answer.
+func (f *Fake) AddSession(id, workspaceID, name string, prompts ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := &session{Session: conductor.Session{ID: id, Name: name, Model: "opus-5-5-1m", Effort: "high"}, workspaceID: workspaceID, status: "idle"}
+	f.sessions[id] = s
+	for _, prompt := range prompts {
+		f.appendPrompt(s, f.id("prompt"), prompt)
+		f.appendAnswer(s, prompt)
+	}
+}
+
+func (f *Fake) appendMessage(s *session, kind string, content any) {
+	raw, _ := json.Marshal(content)
+	s.messages = append(s.messages, conductor.Message{
+		ID: f.id("message"), SessionID: s.ID, SessionIndex: len(s.messages), Type: kind, Content: raw, ReceivedAt: f.stamp(),
+	})
+	if w := f.workspaces[s.workspaceID]; w != nil {
+		w.LastActivityAt = f.stamp()
+	}
+}
+
+func (f *Fake) appendPrompt(s *session, messageID, text string) {
+	f.appendMessage(s, "userMessage", map[string]any{"id": messageID, "text": text})
+}
+
+func (f *Fake) appendAnswer(s *session, prompt string) {
+	toolID := f.id("tool")
+	f.appendMessage(s, "agent", map[string]any{"rawPayload": map[string]any{"type": "assistant", "message": map[string]any{"content": []any{
+		map[string]any{"type": "thinking", "thinking": "Looking at the workspace first."},
+		map[string]any{"type": "tool_use", "id": toolID, "name": "Bash", "input": map[string]any{"command": "git status --short"}},
+	}}}})
+	f.appendMessage(s, "agent", map[string]any{"rawPayload": map[string]any{"type": "user", "message": map[string]any{"content": []any{
+		map[string]any{"type": "tool_result", "tool_use_id": toolID, "content": " M README.md"},
+	}}}})
+	f.appendMessage(s, "agent", map[string]any{"rawPayload": map[string]any{"type": "assistant", "message": map[string]any{"content": []any{
+		map[string]any{"type": "text", "text": "Done: " + prompt},
+	}}}})
+	f.appendMessage(s, "agent", map[string]any{"rawPayload": map[string]any{"type": "result", "subtype": "success", "is_error": false}})
+}
+
+// Finish ends a session's running turn with an answer.
+func (f *Fake) Finish(sessionID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.sessions[sessionID]
+	if s == nil || s.status != "working" {
+		return
+	}
+	prompt := ""
+	for i := len(s.messages) - 1; i >= 0; i-- {
+		var content struct {
+			Text string `json:"text"`
+		}
+		if s.messages[i].Type == "userMessage" && json.Unmarshal(s.messages[i].Content, &content) == nil {
+			prompt = content.Text
+			break
+		}
+	}
+	f.appendAnswer(s, prompt)
+	s.status = "idle"
+}
+
+func (f *Fake) startTurn(s *session, messageID, text string) {
+	f.appendPrompt(s, messageID, text)
+	s.status = "working"
+	if f.ReplyAfter > 0 {
+		id := s.ID
+		time.AfterFunc(f.ReplyAfter, func() { f.Finish(id) })
+	}
+}
+
+func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.Calls = append(f.Calls, r.Method+" "+r.URL.Path)
+	f.mu.Unlock()
+	if r.Header.Get("Authorization") != "Bearer test-key" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"userMessage": "Invalid API key."})
+		return
+	}
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/v0/projects":
+		writePage(w, r, f.projects)
+	case r.Method == http.MethodGet && r.URL.Path == "/v0/sections":
+		writePage(w, r, f.sections)
+	case r.Method == http.MethodGet && r.URL.Path == "/v0/workspaces":
+		writePage(w, r, f.listWorkspaces(r))
+	case r.Method == http.MethodPost && r.URL.Path == "/v0/workspaces":
+		f.createWorkspace(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/v0/sessions":
+		f.createSession(w, r)
+	case r.Method == http.MethodGet && len(parts) == 3 && parts[1] == "workspaces":
+		ws := f.workspaces[parts[2]]
+		if ws == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"userMessage": "No such workspace."})
+			return
+		}
+		writeJSON(w, http.StatusOK, ws)
+	case len(parts) == 4 && parts[1] == "workspaces" && parts[3] == "sessions":
+		var out []conductor.Session
+		for _, s := range f.sortedSessions() {
+			if s.workspaceID == parts[2] {
+				out = append(out, s.Session)
+			}
+		}
+		writePage(w, r, out)
+	case len(parts) == 4 && parts[1] == "workspaces" && (parts[3] == "archive" || parts[3] == "unarchive"):
+		ws := f.workspaces[parts[2]]
+		if ws == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"userMessage": "No such workspace."})
+			return
+		}
+		ws.State = map[string]string{"archive": "archived", "unarchive": "ready"}[parts[3]]
+		writeJSON(w, http.StatusOK, map[string]any{})
+	case len(parts) >= 3 && parts[1] == "sessions":
+		f.sessionRoute(w, r, parts)
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]string{"userMessage": "Not found."})
+	}
+}
+
+func (f *Fake) sortedSessions() []*session {
+	out := make([]*session, 0, len(f.sessions))
+	for _, s := range f.sessions {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out
+}
+
+func (f *Fake) listWorkspaces(r *http.Request) []conductor.Workspace {
+	includeArchived := r.URL.Query().Get("includeArchived") == "true"
+	var out []conductor.Workspace
+	for _, w := range f.workspaces {
+		if w.State == "archived" && !includeArchived {
+			continue
+		}
+		out = append(out, *w)
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out
+}
+
+func (f *Fake) createWorkspace(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ProjectID string `json:"projectId"`
+		Message   string `json:"message"`
+		Model     string `json:"model"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	wsID := f.id("workspace")
+	now := f.stamp()
+	f.workspaces[wsID] = &conductor.Workspace{ID: wsID, ProjectID: in.ProjectID, Name: "new-workspace-" + wsID, State: "ready", CreatedAt: now, LastActivityAt: now}
+	s := &session{Session: conductor.Session{ID: f.id("session"), Name: "New session", Model: in.Model}, workspaceID: wsID, status: "idle"}
+	f.sessions[s.ID] = s
+	if in.Message != "" {
+		f.startTurn(s, f.id("prompt"), in.Message)
+	}
+	writeJSON(w, http.StatusOK, conductor.CreatedWorkspace{WorkspaceID: wsID, SessionID: s.ID})
+}
+
+func (f *Fake) createSession(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		WorkspaceID string `json:"workspaceId"`
+		SessionID   string `json:"sessionId"`
+		Name        string `json:"name"`
+		Model       string `json:"model"`
+		MessageID   string `json:"messageId"`
+		Message     string `json:"message"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	if f.workspaces[in.WorkspaceID] == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"userMessage": "No such workspace."})
+		return
+	}
+	s := &session{Session: conductor.Session{ID: firstNonEmpty(in.SessionID, f.id("session")), Name: in.Name, Model: in.Model}, workspaceID: in.WorkspaceID, status: "idle"}
+	f.sessions[s.ID] = s
+	if in.Message != "" {
+		f.startTurn(s, firstNonEmpty(in.MessageID, f.id("prompt")), in.Message)
+	}
+	writeJSON(w, http.StatusOK, s.Session)
+}
+
+func (f *Fake) sessionRoute(w http.ResponseWriter, r *http.Request, parts []string) {
+	s := f.sessions[parts[2]]
+	if s == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"userMessage": "No such session."})
+		return
+	}
+	action := ""
+	if len(parts) == 4 {
+		action = parts[3]
+	}
+	switch {
+	case action == "status":
+		writeJSON(w, http.StatusOK, conductor.SessionStatus{WorkspaceID: s.workspaceID, SessionID: s.ID, Status: s.status, UpdatedAt: f.stamp()})
+	case action == "messages" && r.Method == http.MethodGet:
+		after := r.URL.Query().Get("after")
+		var out []conductor.Message
+		found := after == ""
+		for _, m := range s.messages {
+			if found {
+				out = append(out, m)
+			}
+			if m.ID == after {
+				found = true
+			}
+		}
+		writePage(w, r, out)
+	case action == "messages":
+		var in struct {
+			MessageID string `json:"messageId"`
+			Message   string `json:"message"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		if s.status == "working" {
+			writeJSON(w, http.StatusConflict, map[string]string{"userMessage": "The agent is still working."})
+			return
+		}
+		f.startTurn(s, firstNonEmpty(in.MessageID, f.id("prompt")), in.Message)
+		writeJSON(w, http.StatusOK, conductor.MessageReceipt{MessageID: in.MessageID, State: "sent"})
+	case action == "cancel":
+		s.status = "idle"
+		writeJSON(w, http.StatusOK, map[string]any{})
+	case action == "rename":
+		var in struct {
+			Name string `json:"name"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		s.Name = in.Name
+		writeJSON(w, http.StatusOK, s.Session)
+	case action == "archive":
+		s.ArchivedAt = f.stamp()
+		writeJSON(w, http.StatusOK, map[string]any{})
+	case action == "unarchive":
+		s.ArchivedAt = ""
+		writeJSON(w, http.StatusOK, map[string]any{})
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]string{"userMessage": "Not found."})
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writePage[T any](w http.ResponseWriter, r *http.Request, items []T) {
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if err != nil || limit <= 0 {
+		limit = 100
+	}
+	end := min(offset+limit, len(items))
+	page := []T{}
+	if offset < len(items) {
+		page = items[offset:end]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": page, "offset": offset, "hasMore": end < len(items)})
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}

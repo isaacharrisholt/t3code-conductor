@@ -1,0 +1,664 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/isaacharrisholt/t3code-conductor/contracts/conformance"
+	"github.com/isaacharrisholt/t3code-conductor/internal/conductor"
+	"github.com/isaacharrisholt/t3code-conductor/internal/config"
+	"github.com/isaacharrisholt/t3code-conductor/internal/fakeconductor"
+)
+
+// env is a gateway in front of a fake Conductor, with one paired client.
+type env struct {
+	t      *testing.T
+	fake   *fakeconductor.Fake
+	hub    *Hub
+	server *Server
+	http   *httptest.Server
+	token  string
+}
+
+// interceptor answers a Conductor request itself when it returns true.
+type interceptor func(w http.ResponseWriter, r *http.Request) bool
+
+func newEnv(t *testing.T, hide ...config.HideRule) *env {
+	t.Helper()
+	return newEnvWith(t, nil, hide...)
+}
+
+func newEnvWith(t *testing.T, intercept interceptor, hide ...config.HideRule) *env {
+	t.Helper()
+	fake := fakeconductor.New()
+	fake.AddProject("proj-1", "Widgets", "git@github.com:acme/widgets.git")
+	fake.AddWorkspace("ws-1", "proj-1", "fix-login")
+	fake.AddSession("sess-1", "ws-1", "Fix login", "Fix the login page")
+	fake.AddWorkspace("ws-archie", "proj-1", "archie-nightly")
+	fake.AddSession("sess-archie", "ws-archie", "Nightly triage", "Triage issues")
+	fake.AddSection("Archie", "ws-archie")
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if intercept == nil || !intercept(w, r) {
+			fake.ServeHTTP(w, r)
+		}
+	}))
+	t.Cleanup(api.Close)
+
+	cfg := config.Config{APIKey: "test-key", APIURL: api.URL, Listen: "127.0.0.1:0", Label: "Conductor", Hide: hide}
+	store, err := OpenStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	hub := NewHub(cfg, conductor.NewClient(api.URL, "test-key"), store, log)
+	hub.lsRemote = func(context.Context, string) ([]string, string, error) {
+		return []string{"feature/login", "main", "release"}, "main", nil
+	}
+	server := NewServer(hub, cfg.Listen, log, nil)
+	gw := httptest.NewServer(server.Handler())
+	t.Cleanup(gw.Close)
+	e := &env{t: t, fake: fake, hub: hub, server: server, http: gw}
+	if intercept == nil {
+		e.poll()
+	}
+	e.token = e.pair()
+	return e
+}
+
+func (e *env) poll() {
+	e.t.Helper()
+	if err := e.hub.PollOnce(context.Background()); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) postForm(path string, form url.Values, token string) (*http.Response, map[string]any) {
+	e.t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, e.http.URL+path, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var body map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&body)
+	return res, body
+}
+
+// pair spends a pairing link's code the way T3 Code's clients do.
+func (e *env) pair() string {
+	e.t.Helper()
+	link := e.server.PairingLink(e.http.URL)
+	code := link[strings.Index(link, "#token=")+len("#token="):]
+	form := url.Values{
+		"grant_type":           {"urn:ietf:params:oauth:grant-type:token-exchange"},
+		"subject_token":        {code},
+		"subject_token_type":   {bootstrapTokenType},
+		"requested_token_type": {accessTokenType},
+	}
+	res, body := e.postForm("/oauth/token", form, "")
+	if res.StatusCode != http.StatusOK {
+		e.t.Fatalf("token exchange: %d %v", res.StatusCode, body)
+	}
+	check(e.t, "http:auth.token:success", body)
+	// A code works once.
+	if res, _ := e.postForm("/oauth/token", form, ""); res.StatusCode != http.StatusUnauthorized {
+		e.t.Fatalf("reused pairing code answered %d", res.StatusCode)
+	}
+	return body["access_token"].(string)
+}
+
+func check(t *testing.T, key string, value any) {
+	t.Helper()
+	if err := conformance.Check(key, value); err != nil {
+		t.Fatalf("does not match T3 Code's contract: %v\nvalue: %s", err, mustJSON(value))
+	}
+}
+
+func mustJSON(v any) string {
+	raw, _ := json.Marshal(v)
+	if len(raw) > 4000 {
+		return string(raw[:4000]) + "…"
+	}
+	return string(raw)
+}
+
+// client is a T3 Code RPC client on the gateway's socket.
+type client struct {
+	t      *testing.T
+	ws     *websocket.Conn
+	nextID int
+	// Frames by request id, in arrival order.
+	frames map[string]chan map[string]any
+}
+
+func (e *env) connect() *client {
+	e.t.Helper()
+	res, body := e.postForm("/api/auth/websocket-ticket", nil, e.token)
+	if res.StatusCode != http.StatusOK {
+		e.t.Fatalf("ticket: %d %v", res.StatusCode, body)
+	}
+	check(e.t, "http:auth.webSocketTicket:success", body)
+	u := strings.Replace(e.http.URL, "http", "ws", 1) + "/ws?orchestrationProtocol=2&wsTicket=" + body["ticket"].(string)
+	ws, _, err := websocket.Dial(context.Background(), u, nil)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	ws.SetReadLimit(64 << 20)
+	c := &client{t: e.t, ws: ws, frames: map[string]chan map[string]any{}}
+	e.t.Cleanup(func() { ws.CloseNow() })
+	go c.read()
+	return c
+}
+
+func (c *client) read() {
+	for {
+		_, data, err := c.ws.Read(context.Background())
+		if err != nil {
+			return
+		}
+		var frame map[string]any
+		if json.Unmarshal(data, &frame) != nil {
+			continue
+		}
+		if id, ok := frame["requestId"]; ok {
+			c.channel(fmt.Sprint(id)) <- frame
+		}
+	}
+}
+
+func (c *client) channel(id string) chan map[string]any {
+	// Requests register before they are sent, so this never races a reader in practice; a
+	// late frame for an unknown id gets its own channel.
+	if ch, ok := c.frames[id]; ok {
+		return ch
+	}
+	ch := make(chan map[string]any, 256)
+	c.frames[id] = ch
+	return ch
+}
+
+func (c *client) send(method string, payload any) string {
+	c.t.Helper()
+	c.nextID++
+	id := fmt.Sprint(c.nextID)
+	c.channel(id)
+	raw, _ := json.Marshal(map[string]any{"_tag": "Request", "id": id, "tag": method, "payload": payload, "headers": []any{}})
+	if err := c.ws.Write(context.Background(), websocket.MessageText, raw); err != nil {
+		c.t.Fatal(err)
+	}
+	return id
+}
+
+func (c *client) next(id string) map[string]any {
+	c.t.Helper()
+	select {
+	case frame := <-c.frames[id]:
+		return frame
+	case <-time.After(5 * time.Second):
+		c.t.Fatalf("no frame for request %s", id)
+		return nil
+	}
+}
+
+// call sends a call and returns its exit, checked against the method's contract.
+func (c *client) call(method string, payload any) map[string]any {
+	c.t.Helper()
+	exit := c.next(c.send(method, payload))["exit"].(map[string]any)
+	if exit["_tag"] == "Success" {
+		check(c.t, "rpc:"+method+":success", exit["value"])
+	} else if cause, ok := exit["cause"].([]any); ok && cause[0].(map[string]any)["_tag"] == "Fail" {
+		check(c.t, "rpc:"+method+":error", cause[0].(map[string]any)["error"])
+	}
+	return exit
+}
+
+// stream is a subscription whose values are checked as they arrive.
+type stream struct {
+	c      *client
+	id     string
+	method string
+	values []map[string]any
+}
+
+func (c *client) subscribe(method string, payload any) *stream {
+	return &stream{c: c, id: c.send(method, payload), method: method}
+}
+
+func (s *stream) next() map[string]any {
+	s.c.t.Helper()
+	for len(s.values) == 0 {
+		frame := s.c.next(s.id)
+		if frame["_tag"] != "Chunk" {
+			s.c.t.Fatalf("%s ended: %s", s.method, mustJSON(frame))
+		}
+		for _, v := range frame["values"].([]any) {
+			value := v.(map[string]any)
+			checkStreamValue(s.c.t, s.method, value)
+			s.values = append(s.values, value)
+		}
+	}
+	v := s.values[0]
+	s.values = s.values[1:]
+	return v
+}
+
+// until reads values until one satisfies match.
+func (s *stream) until(match func(map[string]any) bool) map[string]any {
+	s.c.t.Helper()
+	for {
+		if v := s.next(); match(v) {
+			return v
+		}
+	}
+}
+
+func checkStreamValue(t *testing.T, method string, value map[string]any) {
+	t.Helper()
+	if method != "orchestration.subscribeThread" {
+		check(t, "rpc:"+method+":success", value)
+		return
+	}
+	// Thread stream items are wrapped in a compact-id transform, so their parts are checked.
+	switch value["kind"] {
+	case "snapshot":
+		projection := value["projection"].(map[string]any)
+		check(t, "schema:OrchestrationV2ThreadProjection", projection)
+		// The projection accepts unknown turn item shapes, so each item is also checked the
+		// way an event carrying it would be, which decodes known types in full.
+		for _, item := range projection["turnItems"].([]any) {
+			check(t, "schema:OrchestrationV2DomainEvent", map[string]any{
+				"id": "check", "threadId": projection["thread"].(map[string]any)["id"],
+				"occurredAt": projection["updatedAt"], "type": "turn-item.updated", "payload": item,
+			})
+		}
+	case "event":
+		check(t, "schema:OrchestrationV2DomainEvent", value["event"])
+	}
+}
+
+func eventOf(v map[string]any) (string, map[string]any) {
+	if v["kind"] != "event" {
+		return "", nil
+	}
+	event := v["event"].(map[string]any)
+	payload, _ := event["payload"].(map[string]any)
+	return event["type"].(string), payload
+}
+
+func itemTypes(projection map[string]any) []string {
+	var types []string
+	for _, item := range projection["turnItems"].([]any) {
+		types = append(types, item.(map[string]any)["type"].(string))
+	}
+	return types
+}
+
+func TestSessionStateAndConfigMatchContracts(t *testing.T) {
+	e := newEnv(t)
+	req, _ := http.NewRequest(http.MethodGet, e.http.URL+"/api/auth/session", nil)
+	req.Header.Set("Authorization", "Bearer "+e.token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var session map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&session)
+	check(t, "http:auth.session:success", session)
+	if session["authenticated"] != true {
+		t.Fatalf("session = %v", session)
+	}
+	res, err = http.Get(e.http.URL + "/.well-known/t3/environment")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var descriptor map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&descriptor)
+	check(t, "http:metadata.descriptor:success", descriptor)
+
+	c := e.connect()
+	config := c.subscribe("subscribeServerConfig", map[string]any{}).next()
+	if config["type"] != "snapshot" {
+		t.Fatalf("first config item = %v", config["type"])
+	}
+	// Calls a stock client makes on its own; each answer is checked against the contract.
+	for _, method := range []string{"server.getConfig", "server.refreshProviders", "server.reportClientActivity", "orchestration.getArchivedShellSnapshot"} {
+		if exit := c.call(method, map[string]any{}); exit["_tag"] != "Success" {
+			t.Fatalf("%s = %s", method, mustJSON(exit))
+		}
+	}
+	lifecycle := c.subscribe("subscribeServerLifecycle", map[string]any{})
+	if v := lifecycle.next(); v["type"] != "welcome" {
+		t.Fatalf("lifecycle = %v", v)
+	}
+}
+
+func TestUnservedMethodsAnswerWithoutBreakingTheSocket(t *testing.T) {
+	e := newEnv(t)
+	c := e.connect()
+	// An unserved stream stays open and silent, as a client's durable subscription needs.
+	silent := c.send("subscribeTerminalMetadata", map[string]any{})
+	exit := c.call("projects.listDirectory", map[string]any{"cwd": "/"})
+	if exit["_tag"] != "Failure" {
+		t.Fatalf("unserved call = %v", exit)
+	}
+	select {
+	case frame := <-c.frames[silent]:
+		t.Fatalf("silent stream sent %v", frame)
+	default:
+	}
+	if exit := c.call("server.probe", map[string]any{}); exit["_tag"] != "Success" {
+		t.Fatalf("socket broke: %v", exit)
+	}
+}
+
+func TestShellShowsSessionsAndHidesMatchingOnes(t *testing.T) {
+	e := newEnv(t, config.HideRule{Section: "*"})
+	c := e.connect()
+	shell := c.subscribe("orchestration.subscribeShell", map[string]any{"requestCompletionMarker": true})
+	snapshot := shell.next()["snapshot"].(map[string]any)
+	threads := snapshot["threads"].([]any)
+	if len(threads) != 1 || threads[0].(map[string]any)["id"] != "sess-1" {
+		t.Fatalf("threads = %s", mustJSON(threads))
+	}
+	project := snapshot["projects"].([]any)[0].(map[string]any)
+	identity := project["repositoryIdentity"].(map[string]any)
+	if identity["canonicalKey"] != "github.com/acme/widgets" {
+		t.Fatalf("identity = %v", identity)
+	}
+	if v := shell.next(); v["kind"] != "synchronized" {
+		t.Fatalf("after snapshot = %v", v)
+	}
+	// A hidden thread cannot be opened either.
+	exit := c.call("orchestration.getThreadProjection", map[string]any{"threadId": "sess-archie"})
+	if exit["_tag"] != "Failure" {
+		t.Fatalf("hidden thread opened: %v", exit)
+	}
+}
+
+func TestSendingAMessageRunsATurn(t *testing.T) {
+	e := newEnv(t)
+	c := e.connect()
+	thread := c.subscribe("orchestration.subscribeThread", map[string]any{"threadId": "sess-1"})
+	projection := thread.next()["projection"].(map[string]any)
+	if got := strings.Join(itemTypes(projection), ","); got != "user_message,reasoning,command_execution,assistant_message" {
+		t.Fatalf("history = %s", got)
+	}
+
+	send := func(messageID, text string) {
+		t.Helper()
+		exit := c.call("orchestration.dispatchCommand", map[string]any{
+			"type": "message.dispatch", "commandId": "cmd-" + messageID, "threadId": "sess-1", "messageId": messageID,
+			"text": text, "attachments": []any{}, "dispatchMode": map[string]any{"type": "queue_after_active"},
+			"createdBy": "user", "creationSource": "web", "createdAt": time.Now().UTC().Format(time.RFC3339),
+		})
+		if exit["_tag"] != "Success" {
+			t.Fatalf("dispatch = %s", mustJSON(exit))
+		}
+	}
+	runStatus := func(messageID, status string) func(map[string]any) bool {
+		return func(v map[string]any) bool {
+			kind, payload := eventOf(v)
+			return kind == "run.updated" && payload["userMessageId"] == messageID && payload["status"] == status
+		}
+	}
+
+	send("msg-1", "Now add a test")
+	// The message shows at once, before Conductor's transcript has it.
+	thread.until(func(v map[string]any) bool {
+		kind, payload := eventOf(v)
+		return kind == "turn-item.updated" && payload["messageId"] == "msg-1"
+	})
+	e.poll()
+	thread.until(runStatus("msg-1", "running"))
+
+	// Conductor takes one turn at a time, so a message sent meanwhile waits in the gateway.
+	send("msg-2", "Then update the docs")
+	thread.until(runStatus("msg-2", "queued"))
+
+	e.fake.Finish("sess-1")
+	e.poll()
+	answered, completed := false, false
+	thread.until(func(v map[string]any) bool {
+		kind, payload := eventOf(v)
+		answered = answered || (kind == "turn-item.updated" && payload["type"] == "assistant_message" && payload["text"] == "Done: Now add a test")
+		completed = completed || runStatus("msg-1", "completed")(v)
+		return answered && completed
+	})
+	// The finished turn frees the thread, and the queued message goes.
+	thread.until(runStatus("msg-2", "starting"))
+	e.poll()
+	thread.until(runStatus("msg-2", "running"))
+}
+
+func TestSettlingArchivesTheSessionThenTheWorkspace(t *testing.T) {
+	e := newEnv(t)
+	c := e.connect()
+	settle := func(kind string) {
+		t.Helper()
+		exit := c.call("orchestration.dispatchCommand", map[string]any{
+			"type": kind, "commandId": "cmd-" + kind, "threadId": "sess-1", "reason": "user",
+			"createdAt": time.Now().UTC().Format(time.RFC3339),
+		})
+		if exit["_tag"] != "Success" {
+			t.Fatalf("%s = %s", kind, mustJSON(exit))
+		}
+	}
+	callsTo := func(suffix string) int {
+		n := 0
+		for _, call := range e.fake.Calls {
+			if strings.HasSuffix(call, suffix) {
+				n++
+			}
+		}
+		return n
+	}
+
+	settle("thread.settle")
+	if callsTo("/sessions/sess-1/archive") != 1 || callsTo("/workspaces/ws-1/archive") != 1 {
+		t.Fatalf("calls = %v", e.fake.Calls)
+	}
+	// The thread stays, settled, so it can be reopened.
+	e.poll()
+	shell := c.subscribe("orchestration.subscribeShell", map[string]any{})
+	threads := shell.next()["snapshot"].(map[string]any)["threads"].([]any)
+	var row map[string]any
+	for _, th := range threads {
+		if th.(map[string]any)["id"] == "sess-1" {
+			row = th.(map[string]any)
+		}
+	}
+	if row == nil || row["settledOverride"] != "settled" {
+		t.Fatalf("settled row = %s", mustJSON(row))
+	}
+
+	settle("thread.unsettle")
+	if callsTo("/workspaces/ws-1/unarchive") != 1 || callsTo("/sessions/sess-1/unarchive") != 1 {
+		t.Fatalf("calls = %v", e.fake.Calls)
+	}
+}
+
+func TestLaunchingAThread(t *testing.T) {
+	e := newEnv(t)
+	c := e.connect()
+	launch := func(threadID string, strategy map[string]any) map[string]any {
+		t.Helper()
+		exit := c.call("orchestration.launchThread", map[string]any{
+			"commandId": "launch-" + threadID, "threadId": threadID, "projectId": "proj-1", "title": "Add dark mode",
+			"modelSelection": map[string]any{"instanceId": "conductor-codex", "model": "gpt-6-sol"},
+			"runtimeMode":    "full-access", "interactionMode": "default", "workspaceStrategy": strategy,
+			"initialMessage": map[string]any{"messageId": "first", "text": "Add dark mode", "attachments": []any{}},
+		})
+		if exit["_tag"] != "Success" {
+			t.Fatalf("launch = %s", mustJSON(exit))
+		}
+		return exit["value"].(map[string]any)
+	}
+
+	// Settling the workspace's only thread archives it; starting a thread there reopens it.
+	if exit := c.call("orchestration.dispatchCommand", map[string]any{
+		"type": "thread.settle", "commandId": "settle", "threadId": "sess-1", "createdAt": time.Now().UTC().Format(time.RFC3339),
+	}); exit["_tag"] != "Success" {
+		t.Fatalf("settle = %s", mustJSON(exit))
+	}
+	inWorkspace := launch("thread-a", map[string]any{"type": "existing_worktree", "worktreePath": workspacePath("ws-1")})
+	if w, err := e.hub.api.GetWorkspace(context.Background(), "ws-1"); err != nil || w.State != "ready" {
+		t.Fatalf("workspace = %+v, %v", w, err)
+	}
+	// The thread keeps the id the client chose.
+	if inWorkspace["threadId"] != "thread-a" {
+		t.Fatalf("threadId = %v", inWorkspace["threadId"])
+	}
+	thread := inWorkspace["projection"].(map[string]any)["thread"].(map[string]any)
+	if thread["worktreePath"] != workspacePath("ws-1") || thread["providerInstanceId"] != "conductor-codex" {
+		t.Fatalf("thread = %s", mustJSON(thread))
+	}
+
+	// The base-branch picker lists the remote's branches, default first.
+	refs := c.call("vcs.listRefs", map[string]any{"cwd": projectRoot("proj-1")})["value"].(map[string]any)["refs"].([]any)
+	if first := refs[0].(map[string]any); len(refs) != 3 || first["name"] != "main" || first["isDefault"] != true {
+		t.Fatalf("refs = %s", mustJSON(refs))
+	}
+
+	fresh := launch("thread-b", map[string]any{"type": "worktree", "baseRef": "origin/main"})
+	if fresh["threadId"] != "thread-b" {
+		t.Fatalf("threadId = %v", fresh["threadId"])
+	}
+	// Once the new workspace moves, the gateway reads its sessions again. The one Conductor
+	// opened it with stays out of view.
+	e.fake.Now = func() time.Time { return time.Now().Add(time.Minute) }
+	e.fake.Finish("thread-b")
+	e.poll()
+	shell := c.subscribe("orchestration.subscribeShell", map[string]any{})
+	var ids []string
+	for _, th := range shell.next()["snapshot"].(map[string]any)["threads"].([]any) {
+		ids = append(ids, th.(map[string]any)["id"].(string))
+	}
+	if got := strings.Join(ids, ","); got != "sess-1,sess-archie,thread-a,thread-b" {
+		t.Fatalf("threads = %s", got)
+	}
+}
+
+// A sweep that fails part-way must read the remaining workspaces next time, not take them as
+// already read.
+func TestSweepThatFailsPartWayCatchesUpNextTime(t *testing.T) {
+	failed := false
+	e := newEnvWith(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if !failed && strings.HasSuffix(r.URL.Path, "/workspaces/ws-archie/sessions") {
+			failed = true
+			w.WriteHeader(http.StatusTooManyRequests)
+			return true
+		}
+		return false
+	})
+	if err := e.hub.PollOnce(context.Background()); err == nil {
+		t.Fatal("the first sweep should have failed")
+	}
+	e.poll()
+	e.hub.mu.Lock()
+	_, ok := e.hub.threads["sess-archie"]
+	e.hub.mu.Unlock()
+	if !ok {
+		t.Fatal("the workspace whose sessions failed to load was never read again")
+	}
+}
+
+// Two transcript reads that overlap, such as a client opening a thread during a poll, must
+// not hold every message twice.
+func TestOverlappingTranscriptReadsKeepOneCopy(t *testing.T) {
+	var gated atomic.Bool
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	e := newEnvWith(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if gated.Load() && strings.HasSuffix(r.URL.Path, "/sessions/sess-1/messages") && r.Method == http.MethodGet {
+			arrived <- struct{}{}
+			<-release
+		}
+		return false
+	})
+	e.poll()
+	e.hub.mu.Lock()
+	e.hub.threads["sess-1"].Messages = nil
+	e.hub.mu.Unlock()
+	gated.Store(true)
+	done := make(chan error, 2)
+	for range 2 {
+		go func() { done <- e.hub.readNewMessages(context.Background(), "sess-1") }()
+	}
+	<-arrived
+	<-arrived
+	close(release)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.hub.mu.Lock()
+	defer e.hub.mu.Unlock()
+	if n := len(e.hub.threads["sess-1"].Messages); n != 5 {
+		t.Fatalf("messages = %d, want 5", n)
+	}
+}
+
+// Stop holds the queue, as T3 asks, so the next queued message waits for Resume.
+func TestStopHoldsTheQueueUntilResumed(t *testing.T) {
+	e := newEnv(t)
+	c := e.connect()
+	command := func(fields map[string]any) {
+		t.Helper()
+		payload := map[string]any{"commandId": "cmd", "threadId": "sess-1", "createdAt": time.Now().UTC().Format(time.RFC3339)}
+		for k, v := range fields {
+			payload[k] = v
+		}
+		if exit := c.call("orchestration.dispatchCommand", payload); exit["_tag"] != "Success" {
+			t.Fatalf("%v = %s", fields["type"], mustJSON(exit))
+		}
+	}
+	send := func(messageID string) {
+		command(map[string]any{
+			"type": "message.dispatch", "messageId": messageID, "text": "Message " + messageID, "attachments": []any{},
+			"dispatchMode": map[string]any{"type": "queue_after_active"}, "createdBy": "user", "creationSource": "web",
+		})
+	}
+	queued := func() bool {
+		e.hub.mu.Lock()
+		defer e.hub.mu.Unlock()
+		for _, p := range e.hub.threads["sess-1"].Pending {
+			if p.MessageID == "msg-2" {
+				return p.Queued
+			}
+		}
+		return false
+	}
+
+	send("msg-1")
+	e.poll()
+	send("msg-2")
+	command(map[string]any{"type": "run.interrupt", "runId": runID("sess-1", "msg-1"), "holdQueue": true})
+	e.poll()
+	if !queued() {
+		t.Fatal("the queued message went after Stop")
+	}
+	command(map[string]any{"type": "queue.resume"})
+	e.poll()
+	if queued() {
+		t.Fatal("the queued message did not go after Resume")
+	}
+}

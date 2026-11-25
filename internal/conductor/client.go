@@ -1,0 +1,341 @@
+// Package conductor is a client for the parts of Conductor's public API
+// (https://api.conductor.build/v0/openapi.json) the gateway uses.
+package conductor
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"time"
+)
+
+const DefaultBaseURL = "https://api.conductor.build"
+
+// Every list endpoint pages with limit/offset. The cap stops a runaway `hasMore` from looping.
+const (
+	pageSize = 100
+	maxPages = 50
+)
+
+type Project struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	GitRemote string `json:"gitRemote"`
+}
+
+type Workspace struct {
+	ID             string `json:"id"`
+	ProjectID      string `json:"projectId"`
+	Name           string `json:"name"`
+	State          string `json:"state"` // initializing | ready | sleeping | archived | deleted | updating
+	RepoURL        string `json:"repoUrl"`
+	CreatedAt      string `json:"createdAt"`
+	DeepLink       string `json:"deepLink"`
+	LastActivityAt string `json:"lastActivityAt"`
+}
+
+type Section struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	WorkspaceIDs []string `json:"workspaceIds"`
+}
+
+type Session struct {
+	ID            string `json:"id"`
+	DeepLink      string `json:"deepLink"`
+	Name          string `json:"name"`
+	Model         string `json:"model"`
+	ResolvedModel string `json:"resolvedModel"`
+	Effort        string `json:"effort"`
+	FastMode      bool   `json:"fastMode"`
+	ArchivedAt    string `json:"archivedAt"`
+}
+
+type SessionStatus struct {
+	WorkspaceID  string `json:"workspaceId"`
+	SessionID    string `json:"sessionId"`
+	Status       string `json:"status"` // idle | working | error
+	UpdatedAt    string `json:"updatedAt"`
+	ErrorMessage string `json:"errorMessage"`
+	LastError    string `json:"lastError"`
+}
+
+// Message content is untyped in Conductor's spec; the transcript package reads it.
+type Message struct {
+	ID           string          `json:"id"`
+	SessionID    string          `json:"sessionId"`
+	SessionIndex int             `json:"sessionIndex"`
+	Type         string          `json:"type"`
+	Content      json.RawMessage `json:"content"`
+	ReceivedAt   string          `json:"receivedAt"`
+}
+
+type MessageReceipt struct {
+	MessageID string `json:"messageId"`
+	State     string `json:"state"`
+}
+
+type CreatedWorkspace struct {
+	WorkspaceID string `json:"workspaceId"`
+	SessionID   string `json:"sessionId"`
+}
+
+type FavoriteModel struct {
+	Agent    string `json:"agent"`
+	Model    string `json:"model"`
+	Effort   string `json:"effort"`
+	FastMode bool   `json:"fastMode"`
+}
+
+// ModelChoice is what Conductor needs to start an agent.
+type ModelChoice struct {
+	Agent    string `json:"agent"`
+	Model    string `json:"model"`
+	Effort   string `json:"effort,omitempty"`
+	FastMode *bool  `json:"fastMode,omitempty"`
+}
+
+type APIError struct {
+	// Zero when the request never got an HTTP response.
+	Status     int
+	Message    string
+	RetryAfter time.Duration
+}
+
+func (e *APIError) Error() string { return e.Message }
+
+type Client struct {
+	BaseURL string
+	APIKey  string
+	HTTP    *http.Client
+}
+
+func NewClient(baseURL, apiKey string) *Client {
+	if baseURL == "" {
+		baseURL = DefaultBaseURL
+	}
+	return &Client{BaseURL: baseURL, APIKey: apiKey, HTTP: &http.Client{Timeout: 20 * time.Second}}
+}
+
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, body, out any) error {
+	u := c.BaseURL + path
+	if len(query) > 0 {
+		u += "?" + query.Encode()
+	}
+	var reader io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, reader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	req.Header.Set("Accept", "application/json")
+	// Conductor's proxy rejects some default user agents with 403.
+	req.Header.Set("User-Agent", "t3code-conductor")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := c.HTTP.Do(req)
+	if err != nil {
+		return &APIError{Message: fmt.Sprintf("Could not reach Conductor (%v).", err)}
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		return &APIError{Status: res.StatusCode, Message: "Conductor's response was cut off."}
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		apiErr := &APIError{Status: res.StatusCode, Message: fmt.Sprintf("Conductor answered with HTTP %d.", res.StatusCode)}
+		var structured struct {
+			UserMessage string `json:"userMessage"`
+		}
+		if json.Unmarshal(data, &structured) == nil && structured.UserMessage != "" {
+			apiErr.Message = structured.UserMessage
+		}
+		if seconds, err := strconv.Atoi(res.Header.Get("Retry-After")); err == nil && seconds >= 0 {
+			apiErr.RetryAfter = time.Duration(seconds) * time.Second
+		}
+		return apiErr
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return &APIError{Status: res.StatusCode, Message: fmt.Sprintf("Conductor returned an unexpected response (%v).", err)}
+	}
+	return nil
+}
+
+type page[T any] struct {
+	Data    []T  `json:"data"`
+	HasMore bool `json:"hasMore"`
+}
+
+func walkPages[T any](ctx context.Context, c *Client, path string, query url.Values) ([]T, error) {
+	var all []T
+	q := url.Values{}
+	for k, v := range query {
+		q[k] = v
+	}
+	q.Set("limit", strconv.Itoa(pageSize))
+	for p := 0; p < maxPages; p++ {
+		q.Set("offset", strconv.Itoa(len(all)))
+		var result page[T]
+		if err := c.do(ctx, http.MethodGet, path, q, nil, &result); err != nil {
+			return nil, err
+		}
+		all = append(all, result.Data...)
+		if !result.HasMore || len(result.Data) == 0 {
+			break
+		}
+	}
+	return all, nil
+}
+
+func (c *Client) ListProjects(ctx context.Context) ([]Project, error) {
+	return walkPages[Project](ctx, c, "/v0/projects", nil)
+}
+
+func (c *Client) ListSections(ctx context.Context) ([]Section, error) {
+	return walkPages[Section](ctx, c, "/v0/sections", nil)
+}
+
+type WorkspaceQuery struct {
+	// Only workspaces whose last activity is at or after this time.
+	Since           time.Time
+	IncludeArchived bool
+}
+
+func (c *Client) ListWorkspaces(ctx context.Context, opts WorkspaceQuery) ([]Workspace, error) {
+	q := url.Values{}
+	if !opts.Since.IsZero() {
+		q.Set("since", opts.Since.UTC().Format(time.RFC3339))
+	}
+	if opts.IncludeArchived {
+		q.Set("includeArchived", "true")
+	}
+	return walkPages[Workspace](ctx, c, "/v0/workspaces", q)
+}
+
+func (c *Client) GetWorkspace(ctx context.Context, workspaceID string) (Workspace, error) {
+	var out Workspace
+	err := c.do(ctx, http.MethodGet, "/v0/workspaces/"+url.PathEscape(workspaceID), nil, nil, &out)
+	return out, err
+}
+
+func (c *Client) ListWorkspaceSessions(ctx context.Context, workspaceID string) ([]Session, error) {
+	q := url.Values{"includeArchived": {"true"}}
+	return walkPages[Session](ctx, c, "/v0/workspaces/"+url.PathEscape(workspaceID)+"/sessions", q)
+}
+
+func (c *Client) GetSessionStatus(ctx context.Context, sessionID string) (SessionStatus, error) {
+	var out SessionStatus
+	err := c.do(ctx, http.MethodGet, "/v0/sessions/"+url.PathEscape(sessionID)+"/status", nil, nil, &out)
+	return out, err
+}
+
+// ListMessages returns every message after `after`, or the whole transcript when it is empty.
+func (c *Client) ListMessages(ctx context.Context, sessionID, after string) ([]Message, error) {
+	var all []Message
+	cursor := after
+	for p := 0; p < maxPages; p++ {
+		q := url.Values{"limit": {strconv.Itoa(pageSize)}}
+		if cursor != "" {
+			q.Set("after", cursor)
+		}
+		var result page[Message]
+		if err := c.do(ctx, http.MethodGet, "/v0/sessions/"+url.PathEscape(sessionID)+"/messages", q, nil, &result); err != nil {
+			return nil, err
+		}
+		all = append(all, result.Data...)
+		if !result.HasMore || len(result.Data) == 0 {
+			break
+		}
+		cursor = result.Data[len(result.Data)-1].ID
+	}
+	return all, nil
+}
+
+type CreateWorkspaceInput struct {
+	ProjectID string `json:"projectId"`
+	Branch    string `json:"branch,omitempty"`
+	Message   string `json:"message,omitempty"`
+	ModelChoice
+}
+
+func (c *Client) CreateWorkspace(ctx context.Context, in CreateWorkspaceInput) (CreatedWorkspace, error) {
+	var out CreatedWorkspace
+	err := c.do(ctx, http.MethodPost, "/v0/workspaces", nil, in, &out)
+	return out, err
+}
+
+type CreateSessionInput struct {
+	WorkspaceID string `json:"workspaceId"`
+	SessionID   string `json:"sessionId,omitempty"`
+	Name        string `json:"name,omitempty"`
+	MessageID   string `json:"messageId,omitempty"`
+	Message     string `json:"message,omitempty"`
+	ModelChoice
+}
+
+func (c *Client) CreateSession(ctx context.Context, in CreateSessionInput) (Session, error) {
+	var out Session
+	err := c.do(ctx, http.MethodPost, "/v0/sessions", nil, in, &out)
+	return out, err
+}
+
+func (c *Client) SendMessage(ctx context.Context, sessionID, messageID, text string) (MessageReceipt, error) {
+	var out MessageReceipt
+	body := map[string]string{"messageId": messageID, "message": text}
+	err := c.do(ctx, http.MethodPost, "/v0/sessions/"+url.PathEscape(sessionID)+"/messages", nil, body, &out)
+	return out, err
+}
+
+func (c *Client) post(ctx context.Context, path string, body any) error {
+	if body == nil {
+		body = map[string]any{}
+	}
+	return c.do(ctx, http.MethodPost, path, nil, body, nil)
+}
+
+func (c *Client) CancelSession(ctx context.Context, sessionID string) error {
+	return c.post(ctx, "/v0/sessions/"+url.PathEscape(sessionID)+"/cancel", nil)
+}
+
+func (c *Client) RenameSession(ctx context.Context, sessionID, name string) error {
+	return c.post(ctx, "/v0/sessions/"+url.PathEscape(sessionID)+"/rename", map[string]string{"name": name})
+}
+
+func (c *Client) SetSessionArchived(ctx context.Context, sessionID string, archived bool) error {
+	return c.post(ctx, "/v0/sessions/"+url.PathEscape(sessionID)+"/"+archiveVerb(archived), nil)
+}
+
+func (c *Client) SetWorkspaceArchived(ctx context.Context, workspaceID string, archived bool) error {
+	return c.post(ctx, "/v0/workspaces/"+url.PathEscape(workspaceID)+"/"+archiveVerb(archived), nil)
+}
+
+func archiveVerb(archived bool) string {
+	if archived {
+		return "archive"
+	}
+	return "unarchive"
+}
+
+func (c *Client) FavoriteModels(ctx context.Context) ([]FavoriteModel, error) {
+	var out struct {
+		FavoriteModels []FavoriteModel `json:"favoriteModels"`
+	}
+	err := c.do(ctx, http.MethodGet, "/v0/favorite-models", nil, nil, &out)
+	return out.FavoriteModels, err
+}
