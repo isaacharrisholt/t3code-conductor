@@ -17,11 +17,15 @@ import (
 // the project's remote with the git and credentials of the machine the gateway runs on.
 const refsCacheTTL = 5 * time.Minute
 
+// A remote that could not be read is tried again this soon.
+const refsRetryTTL = 30 * time.Second
+
 type remoteRefs struct {
 	branches []string
 	// Empty when the remote did not say.
 	defaultBranch string
 	readAt        time.Time
+	ttl           time.Duration
 }
 
 // lsRemote lists a remote's branches and its default branch.
@@ -82,20 +86,24 @@ func (h *Hub) remoteRefs(ctx context.Context, remote string) remoteRefs {
 	h.mu.Lock()
 	cached, ok := h.refs[remote]
 	h.mu.Unlock()
-	if ok && h.now().Sub(cached.readAt) < refsCacheTTL {
+	if ok && h.now().Sub(cached.readAt) < cached.ttl {
 		return cached
 	}
-	branches, defaultBranch, err := h.lsRemote(ctx, remote)
+	// The listing finishes even when the picker that asked closes first, so its result is
+	// there for the next one.
+	listCtx := context.WithoutCancel(ctx)
+	branches, defaultBranch, err := h.lsRemote(listCtx, remote)
 	if ssh, ok := sshRemote(remote); err != nil && ok {
 		// Conductor often records a project's remote over HTTPS, which needs credentials many
 		// machines only have for SSH.
-		branches, defaultBranch, err = h.lsRemote(ctx, ssh)
+		branches, defaultBranch, err = h.lsRemote(listCtx, ssh)
 	}
+	ttl := refsCacheTTL
 	if err != nil || len(branches) == 0 {
 		h.log.Warn("could not list the remote's branches; offering main", "remote", remote, "error", err)
-		branches, defaultBranch = []string{"main"}, "main"
+		branches, defaultBranch, ttl = []string{"main"}, "main", refsRetryTTL
 	}
-	refs := remoteRefs{branches: branches, defaultBranch: defaultBranch, readAt: h.now()}
+	refs := remoteRefs{branches: branches, defaultBranch: defaultBranch, readAt: h.now(), ttl: ttl}
 	h.mu.Lock()
 	h.refs[remote] = refs
 	h.mu.Unlock()

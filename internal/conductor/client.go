@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -268,10 +269,22 @@ func (c *Client) GetSessionStatus(ctx context.Context, sessionID string) (Sessio
 }
 
 // ListMessages returns every message after `after`, or the whole transcript when it is empty.
+// Conductor serves at most 100 messages a page, and an agent's session runs to thousands, each
+// tool call and status change being one. A whole transcript is read several pages at a time;
+// the cap only stops a runaway hasMore.
+const (
+	messagePagesAtOnce = 6
+	maxMessagePages    = 2000
+)
+
+// ListMessages reads a session's messages after a given one, or all of them when after is empty.
 func (c *Client) ListMessages(ctx context.Context, sessionID, after string) ([]Message, error) {
+	if after == "" {
+		return c.listAllMessages(ctx, sessionID)
+	}
 	var all []Message
 	cursor := after
-	for p := 0; p < maxPages; p++ {
+	for p := 0; p < maxMessagePages; p++ {
 		q := url.Values{"limit": {strconv.Itoa(pageSize)}}
 		if cursor != "" {
 			q.Set("after", cursor)
@@ -285,6 +298,49 @@ func (c *Client) ListMessages(ctx context.Context, sessionID, after string) ([]M
 			break
 		}
 		cursor = result.Data[len(result.Data)-1].ID
+	}
+	return all, nil
+}
+
+// listAllMessages reads a whole transcript by offset. The first page comes alone, since most
+// sessions fit in it; after that, pages come messagePagesAtOnce at a time, in order.
+func (c *Client) listAllMessages(ctx context.Context, sessionID string) ([]Message, error) {
+	path := "/v0/sessions/" + url.PathEscape(sessionID) + "/messages"
+	read := func(n int) (page[Message], error) {
+		var result page[Message]
+		q := url.Values{"limit": {strconv.Itoa(pageSize)}, "offset": {strconv.Itoa(n * pageSize)}}
+		err := c.do(ctx, http.MethodGet, path, q, nil, &result)
+		return result, err
+	}
+	first, err := read(0)
+	if err != nil {
+		return nil, err
+	}
+	all := first.Data
+	if !first.HasMore || len(first.Data) < pageSize {
+		return all, nil
+	}
+	for next := 1; next < maxMessagePages; next += messagePagesAtOnce {
+		pages := make([]page[Message], messagePagesAtOnce)
+		errs := make([]error, messagePagesAtOnce)
+		var wg sync.WaitGroup
+		for i := range messagePagesAtOnce {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				pages[i], errs[i] = read(next + i)
+			}()
+		}
+		wg.Wait()
+		for i := range messagePagesAtOnce {
+			if errs[i] != nil {
+				return nil, errs[i]
+			}
+			all = append(all, pages[i].Data...)
+			if !pages[i].HasMore || len(pages[i].Data) < pageSize {
+				return all, nil
+			}
+		}
 	}
 	return all, nil
 }

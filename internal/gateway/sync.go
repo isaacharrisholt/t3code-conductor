@@ -238,17 +238,22 @@ func (h *Hub) sweep(ctx context.Context, withProjects bool) error {
 // readSessions reads the session lists of moved workspaces, a few at a time. The first error
 // stops the rest, which the next sweep reads since their workspaces stay unrecorded.
 func (h *Hub) readSessions(ctx context.Context, moved []conductor.Workspace) error {
+	return inParallel(ctx, moved, sweepConcurrency, h.readWorkspaceSessions)
+}
+
+// inParallel runs do for each item, n at a time. The first error stops the rest and is returned.
+func inParallel[T any](ctx context.Context, items []T, n int, do func(context.Context, T) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	work := make(chan conductor.Workspace)
-	errs := make(chan error, sweepConcurrency)
+	work := make(chan T)
+	errs := make(chan error, n)
 	var wg sync.WaitGroup
-	for range min(sweepConcurrency, len(moved)) {
+	for range min(n, len(items)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for w := range work {
-				if err := h.readWorkspaceSessions(ctx, w); err != nil {
+			for item := range work {
+				if err := do(ctx, item); err != nil {
 					errs <- err
 					cancel()
 					return
@@ -257,9 +262,9 @@ func (h *Hub) readSessions(ctx context.Context, moved []conductor.Workspace) err
 		}()
 	}
 feed:
-	for _, w := range moved {
+	for _, item := range items {
 		select {
-		case work <- w:
+		case work <- item:
 		case <-ctx.Done():
 			break feed
 		}
@@ -334,6 +339,9 @@ func parseTime(s string) time.Time {
 	return t
 }
 
+// How many threads a fast poll reads at once, so a long transcript read holds up no other.
+const pollConcurrency = 4
+
 // fastPoll reads the threads in use. Status says whether a turn runs; new messages are read
 // while it does, and once more when it stops.
 func (h *Hub) fastPoll(ctx context.Context) error {
@@ -349,69 +357,119 @@ func (h *Hub) fastPoll(ctx context.Context) error {
 		}
 	}
 	h.mu.Unlock()
+	return inParallel(ctx, ids, pollConcurrency, h.pollThread)
+}
 
-	for _, id := range ids {
-		status, err := h.api.GetSessionStatus(ctx, id)
-		if err != nil {
-			if threadOnly(err) {
-				h.log.Warn("could not read a session's status", "thread", id, "error", err)
-				continue
-			}
-			return err
+// pollThread reads one thread's status, and its new messages when it may have some.
+func (h *Hub) pollThread(ctx context.Context, id string) error {
+	status, err := h.api.GetSessionStatus(ctx, id)
+	if err != nil {
+		if threadOnly(err) {
+			h.log.Warn("could not read a session's status", "thread", id, "error", err)
+			return nil
 		}
-		h.mu.Lock()
-		th, ok := h.threads[id]
-		if !ok {
-			h.mu.Unlock()
-			continue
-		}
-		changed := th.Status != status.Status
-		// A busy thread is read even when Conductor still says idle: a quick turn can start and
-		// finish between two polls.
-		read := changed || status.Status == "working" || len(th.Pending) > 0 || h.open[id] != nil || th.busy()
-		th.Status = status.Status
-		th.StatusError = firstNonEmpty(status.ErrorMessage, status.LastError)
-		delete(h.dirty, id)
-		h.publishLocked()
+		return err
+	}
+	h.mu.Lock()
+	th, ok := h.threads[id]
+	if !ok {
 		h.mu.Unlock()
-		if read {
-			if err := h.readNewMessages(ctx, id); err != nil {
-				if !threadOnly(err) {
-					return err
-				}
-				h.log.Warn("could not read a transcript", "thread", id, "error", err)
-			}
+		return nil
+	}
+	changed := th.Status != status.Status
+	// A busy thread is read even when Conductor still says idle: a quick turn can start and
+	// finish between two polls. A transcript no client has opened is not read, since it can
+	// run to thousands of messages, unless a message T3 sent waits to be found in it.
+	loaded := th.Messages != nil
+	read := len(th.Pending) > 0 || (loaded && (changed || status.Status == "working" || h.open[id] != nil || th.busy()))
+	th.Status = status.Status
+	th.StatusError = firstNonEmpty(status.ErrorMessage, status.LastError)
+	delete(h.dirty, id)
+	h.publishLocked()
+	h.mu.Unlock()
+	if read {
+		readMessages := h.readNewMessages
+		if !loaded {
+			readMessages = h.readWholeTranscript
 		}
-		if status.Status != "working" {
-			h.mu.Lock()
-			if th, ok := h.threads[id]; ok && th.dropUnrecordedSends(h.now()) {
-				h.publishLocked()
+		if err := readMessages(ctx, id); err != nil {
+			if !threadOnly(err) {
+				return err
 			}
-			h.mu.Unlock()
-			h.sendQueued(ctx, id)
+			h.log.Warn("could not read a transcript", "thread", id, "error", err)
 		}
+	}
+	if status.Status != "working" {
+		h.mu.Lock()
+		if th, ok := h.threads[id]; ok && th.dropUnrecordedSends(h.now()) {
+			h.publishLocked()
+		}
+		h.mu.Unlock()
+		h.sendQueued(ctx, id)
 	}
 	return nil
 }
 
-// loadTranscript reads a thread's whole transcript the first time a client opens it.
+// A first transcript read may take a while for a long session; this bounds it.
+const transcriptLoadTimeout = 3 * time.Minute
+
+// transcriptLoad is a first read of a thread's transcript under way.
+type transcriptLoad struct {
+	done chan struct{}
+	err  error
+}
+
+// loadTranscript reads a thread's whole transcript the first time a client opens it, and says
+// why it could not in the client's terms.
 func (h *Hub) loadTranscript(ctx context.Context, id string) error {
 	h.mu.Lock()
-	th, ok := h.visibleThreadLocked(id)
-	loaded := ok && th.Messages != nil
+	_, ok := h.visibleThreadLocked(id)
 	h.mu.Unlock()
 	if !ok {
 		return threadNotFound(id)
 	}
-	if loaded {
-		return nil
-	}
-	if err := h.readNewMessages(ctx, id); err != nil {
+	if err := h.readWholeTranscript(ctx, id); err != nil {
 		var apiErr *conductor.APIError
 		if errors.As(err, &apiErr) {
 			return failure("OrchestrationV2GetThreadProjectionError", map[string]any{"threadId": id, "message": apiErr.Message})
 		}
 		return err
+	}
+	return nil
+}
+
+// readWholeTranscript reads a thread's transcript the first time anything needs it. Callers
+// that need it meanwhile wait for the same read, and a caller that gives up does not stop it,
+// so a long transcript is read once even while clients retry.
+func (h *Hub) readWholeTranscript(ctx context.Context, id string) error {
+	h.mu.Lock()
+	th, ok := h.threads[id]
+	if !ok || th.Messages != nil {
+		h.mu.Unlock()
+		return nil
+	}
+	load := h.loading[id]
+	if load == nil {
+		load = &transcriptLoad{done: make(chan struct{})}
+		h.loading[id] = load
+		go func() {
+			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), transcriptLoadTimeout)
+			defer cancel()
+			load.err = h.readNewMessages(readCtx, id)
+			h.mu.Lock()
+			delete(h.loading, id)
+			h.mu.Unlock()
+			close(load.done)
+		}()
+	}
+	h.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-load.done:
+	}
+	if load.err != nil {
+		return load.err
 	}
 	h.mu.Lock()
 	h.dirty[id] = true

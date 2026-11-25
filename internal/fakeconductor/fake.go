@@ -539,7 +539,8 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writePage[T any](w http.ResponseWriter, r *http.Request, items []T) {
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
-	if err != nil || limit <= 0 {
+	// Conductor serves at most 100 items a page, whatever the limit asked for.
+	if err != nil || limit <= 0 || limit > 100 {
 		limit = 100
 	}
 	end := min(offset+limit, len(items))

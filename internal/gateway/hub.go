@@ -40,6 +40,8 @@ type Hub struct {
 	urlKey     []byte
 	// Files Conductor holds, by the id T3 knows them by.
 	remoteFiles map[string]remoteFile
+	// First transcript reads under way, by thread.
+	loading map[string]*transcriptLoad
 
 	mu       sync.Mutex
 	projects map[string]conductor.Project
@@ -135,6 +137,7 @@ func NewHub(cfg config.Config, api *conductor.Client, store *Store, log *slog.Lo
 		uploadsDir:       filepath.Join(filepath.Dir(store.path), "uploads"),
 		urlKey:           newURLKey(),
 		remoteFiles:      map[string]remoteFile{},
+		loading:          map[string]*transcriptLoad{},
 		refs:             map[string]remoteRefs{},
 		projects:         map[string]conductor.Project{},
 		sections:         map[string]conductor.Section{},

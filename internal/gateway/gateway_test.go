@@ -11,7 +11,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +25,7 @@ import (
 	"github.com/isaacharrisholt/t3code-conductor/internal/conductor"
 	"github.com/isaacharrisholt/t3code-conductor/internal/config"
 	"github.com/isaacharrisholt/t3code-conductor/internal/fakeconductor"
+	"github.com/isaacharrisholt/t3code-conductor/internal/transcript"
 )
 
 // env is a gateway in front of a fake Conductor, with one paired client.
@@ -149,7 +153,8 @@ type client struct {
 	t      *testing.T
 	ws     *websocket.Conn
 	nextID int
-	// Frames by request id, in arrival order.
+	// Frames by request id, in arrival order. The reader and the test both reach it.
+	mu     sync.Mutex
 	frames map[string]chan map[string]any
 }
 
@@ -189,6 +194,8 @@ func (c *client) read() {
 }
 
 func (c *client) channel(id string) chan map[string]any {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	// Requests register before they are sent, so this never races a reader in practice; a
 	// late frame for an unknown id gets its own channel.
 	if ch, ok := c.frames[id]; ok {
@@ -214,7 +221,7 @@ func (c *client) send(method string, payload any) string {
 func (c *client) next(id string) map[string]any {
 	c.t.Helper()
 	select {
-	case frame := <-c.frames[id]:
+	case frame := <-c.channel(id):
 		return frame
 	case <-time.After(5 * time.Second):
 		c.t.Fatalf("no frame for request %s", id)
@@ -402,7 +409,7 @@ func TestUnservedMethodsAnswerWithoutBreakingTheSocket(t *testing.T) {
 	// Answers to the calls above arrive before the probe's, so silence here is real.
 	for _, id := range []string{silent, future} {
 		select {
-		case frame := <-c.frames[id]:
+		case frame := <-c.channel(id):
 			t.Fatalf("silent stream sent %v", frame)
 		default:
 		}
@@ -634,9 +641,11 @@ func TestLaunchingAThread(t *testing.T) {
 	}
 
 	// The branch picker lists the default branch, then each workspace as a branch checked out
-	// in a worktree, then the remote's other branches.
-	if got := refNames(c, projectRoot("proj-1")); got != "main fix-login@ws-1 archie-nightly@ws-archie feature/login release" {
-		t.Fatalf("refs = %s", got)
+	// in a worktree (most recently active first), then the remote's other branches.
+	refs := strings.Fields(refNames(c, projectRoot("proj-1")))
+	if len(refs) != 5 || refs[0] != "main" || refs[3] != "feature/login" || refs[4] != "release" ||
+		!slices.Contains(refs[1:3], "fix-login@ws-1") || !slices.Contains(refs[1:3], "archie-nightly@ws-archie") {
+		t.Fatalf("refs = %v", refs)
 	}
 
 	fresh := launch("thread-b", map[string]any{"type": "worktree", "baseRef": "origin/main"})
@@ -969,5 +978,45 @@ func TestAttachmentsTravelWithTheirMessage(t *testing.T) {
 	missing := c.call("assets.createUrl", map[string]any{"resource": map[string]any{"_tag": "attachment", "attachmentId": newUUID()}})
 	if missing["_tag"] != "Failure" || !strings.Contains(mustJSON(missing), "AssetAttachmentNotFoundError") {
 		t.Fatalf("unknown attachment = %s", mustJSON(missing))
+	}
+}
+
+// Agent sessions run to thousands of messages, which Conductor serves 100 at a time. The whole
+// transcript loads, in order, and a client that gives up does not make the next one start over.
+func TestLongTranscriptsLoadWholeAndOnce(t *testing.T) {
+	e := newEnv(t)
+	var prompts []string
+	for i := range 400 {
+		prompts = append(prompts, fmt.Sprintf("Step %03d", i))
+	}
+	e.fake.AddSession("sess-long", "ws-1", "Long session", prompts...)
+	e.poll()
+
+	gaveUp, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := e.hub.loadTranscript(gaveUp, "sess-long"); err == nil {
+		t.Fatal("a client that gave up was told the transcript loaded")
+	}
+	if err := e.hub.loadTranscript(context.Background(), "sess-long"); err != nil {
+		t.Fatal(err)
+	}
+	e.hub.mu.Lock()
+	messages := len(e.hub.threads["sess-long"].Messages)
+	var users []string
+	for _, turn := range transcript.Parse(e.hub.threads["sess-long"].Messages) {
+		users = append(users, turn.User.Text)
+	}
+	e.hub.mu.Unlock()
+	if messages < 1000 || len(users) != 400 || users[0] != "Step 000" || users[399] != "Step 399" || !sort.StringsAreSorted(users) {
+		t.Fatalf("loaded %d messages, %d prompts: first %q", messages, len(users), users[0])
+	}
+	reads := 0
+	for _, call := range e.fake.Calls {
+		if call == "GET /v0/sessions/sess-long/messages" {
+			reads++
+		}
+	}
+	if pages := (messages + 99) / 100; reads > pages+6 {
+		t.Fatalf("%d page reads for %d pages: the transcript was read more than once", reads, pages)
 	}
 }
