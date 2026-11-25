@@ -52,12 +52,19 @@ func conductorMessage(err error) string {
 	return err.Error()
 }
 
-// Dispatch runs one orchestration command against Conductor.
-func (h *Hub) Dispatch(ctx context.Context, payload json.RawMessage) (any, error) {
+// Dispatch runs one orchestration command against Conductor. A refused command is logged,
+// since T3 shows the reason only briefly.
+func (h *Hub) Dispatch(ctx context.Context, payload json.RawMessage) (_ any, err error) {
 	var c command
 	if err := json.Unmarshal(payload, &c); err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			h.log.Warn("command failed", "type", c.Type, "thread", c.ThreadID, "error", err)
+		}
+	}()
+	h.knownThread(ctx, c.ThreadID)
 	h.mu.Lock()
 	th, ok := h.visibleThreadLocked(c.ThreadID)
 	var sessionID, workspaceID string
@@ -69,7 +76,6 @@ func (h *Hub) Dispatch(ctx context.Context, payload json.RawMessage) (any, error
 		return nil, dispatchError(c, "This Conductor session is not available.")
 	}
 
-	var err error
 	switch c.Type {
 	case "message.dispatch":
 		err = h.send(ctx, c)

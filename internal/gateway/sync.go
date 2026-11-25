@@ -41,6 +41,7 @@ func (h *Hub) sweepLoop(ctx context.Context) {
 		if h.waitForBackoff(ctx) {
 			err := h.sweep(ctx)
 			h.recordOutcome("sweep", err)
+			h.sweptOnce.Do(func() { close(h.swept) })
 			h.mu.Lock()
 			resweep := h.resweep
 			h.resweep = false
@@ -483,10 +484,7 @@ type transcriptLoad struct {
 // loadTranscript reads a thread's whole transcript the first time a client opens it, and says
 // why it could not in the client's terms.
 func (h *Hub) loadTranscript(ctx context.Context, id string) error {
-	h.mu.Lock()
-	_, ok := h.visibleThreadLocked(id)
-	h.mu.Unlock()
-	if !ok {
+	if !h.knownThread(ctx, id) {
 		return threadNotFound(id)
 	}
 	if err := h.readWholeTranscript(ctx, id); err != nil {
@@ -628,7 +626,9 @@ func (th *Thread) settleArrivals() {
 
 // PollOnce runs one sweep and one fast poll. Tests drive the hub with it instead of Run.
 func (h *Hub) PollOnce(ctx context.Context) error {
-	if err := h.sweep(ctx); err != nil {
+	err := h.sweep(ctx)
+	h.sweptOnce.Do(func() { close(h.swept) })
+	if err != nil {
 		return err
 	}
 	return h.fastPoll(ctx)
@@ -657,4 +657,25 @@ func (th *Thread) dropUnrecordedSends(now time.Time) bool {
 	}
 	th.Pending = kept
 	return dropped
+}
+
+// knownThread says whether a thread shows. Right after a start it waits for the first sweep
+// before saying no: clients that reconnect after a restart act on threads the gateway is
+// still reading.
+func (h *Hub) knownThread(ctx context.Context, id string) bool {
+	h.mu.Lock()
+	_, ok := h.visibleThreadLocked(id)
+	h.mu.Unlock()
+	if ok {
+		return true
+	}
+	select {
+	case <-h.swept:
+	case <-ctx.Done():
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok = h.visibleThreadLocked(id)
+	return ok
 }

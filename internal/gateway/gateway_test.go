@@ -1066,3 +1066,41 @@ func TestOnlyYourOwnWorkspacesShow(t *testing.T) {
 		t.Fatalf("threads = %v, want %v", shown, want)
 	}
 }
+
+// A client that reconnects after a restart can act on a thread before the gateway has read it
+// again; the command waits for the first sweep rather than failing.
+func TestCommandsWaitForTheFirstSweep(t *testing.T) {
+	// An interceptor that passes everything on, so the environment starts unswept.
+	e := newEnvWith(t, func(http.ResponseWriter, *http.Request) bool { return false })
+	c := e.connect()
+	id := c.send("orchestration.dispatchCommand", map[string]any{
+		"type": "thread.settle", "commandId": "settle", "threadId": "sess-1", "createdAt": time.Now().UTC().Format(time.RFC3339),
+	})
+	e.poll()
+	if exit := c.next(id)["exit"].(map[string]any); exit["_tag"] != "Success" {
+		t.Fatalf("settle = %s", mustJSON(exit))
+	}
+}
+
+// A command Conductor turns away for going too fast is tried again after the wait it asks for.
+func TestCommandsRetryAfterARateLimit(t *testing.T) {
+	var limited atomic.Bool
+	e := newEnvWith(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v0/sessions/sess-1/archive" && !limited.Swap(true) {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return true
+		}
+		return false
+	})
+	e.poll()
+	c := e.connect()
+	if exit := c.call("orchestration.dispatchCommand", map[string]any{
+		"type": "thread.settle", "commandId": "settle", "threadId": "sess-1", "createdAt": time.Now().UTC().Format(time.RFC3339),
+	}); exit["_tag"] != "Success" {
+		t.Fatalf("settle = %s", mustJSON(exit))
+	}
+	if !limited.Load() {
+		t.Fatal("the archive was never turned away")
+	}
+}

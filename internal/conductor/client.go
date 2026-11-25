@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -137,7 +138,25 @@ func NewClient(baseURL, apiKey string) *Client {
 	return &Client{BaseURL: baseURL, APIKey: apiKey, HTTP: &http.Client{Timeout: 20 * time.Second}}
 }
 
+// A request Conductor turns away for going too fast is tried once more after the wait it asks for,
+// when that wait is short, so a click in T3 does not fail because a poll used up the allowance.
+const maxRetryWait = 15 * time.Second
+
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body, out any) error {
+	err := c.once(ctx, method, path, query, body, out)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusTooManyRequests || apiErr.RetryAfter <= 0 || apiErr.RetryAfter > maxRetryWait {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(apiErr.RetryAfter):
+	}
+	return c.once(ctx, method, path, query, body, out)
+}
+
+func (c *Client) once(ctx context.Context, method, path string, query url.Values, body, out any) error {
 	u := c.BaseURL + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()

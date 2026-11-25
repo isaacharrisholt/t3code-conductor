@@ -46,6 +46,9 @@ type Hub struct {
 	workspaceProjects map[string]string
 	// The Conductor member the API key belongs to, read once. Only their workspaces show.
 	userID string
+	// Closed once the first sweep after a start has ended; see knownThread.
+	swept     chan struct{}
+	sweptOnce sync.Once
 
 	mu       sync.Mutex
 	projects map[string]conductor.Project
@@ -135,6 +138,7 @@ func NewHub(cfg config.Config, api *conductor.Client, store *Store, log *slog.Lo
 	return &Hub{
 		cfg: cfg, api: api, store: store, log: log, now: time.Now,
 		wake:              make(chan struct{}, 1),
+		swept:             make(chan struct{}),
 		configChanged:     func() {},
 		lsRemote:          lsRemote,
 		setupInterval:     fastInterval,
