@@ -30,6 +30,7 @@ func main() {
 	fake.AddWorkspace("ws-archie", "proj-1", "archie-nightly")
 	fake.AddSession("sess-archie", "ws-archie", "[Archie] Nightly triage", "Triage last night's issues.")
 	fake.AddSection("Archie", "ws-archie")
+	fake.Pin("ws-2")
 
 	log.Printf("fake Conductor on http://%s (API key: test-key)", *listen)
 	log.Fatal(http.ListenAndServe(*listen, fake))
