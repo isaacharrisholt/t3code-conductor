@@ -40,8 +40,10 @@ type Workspace struct {
 }
 
 type Section struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// "pinned" for the Pinned section every account has, "custom" for the rest.
+	Kind         string   `json:"kind"`
 	WorkspaceIDs []string `json:"workspaceIds"`
 }
 
@@ -148,6 +150,10 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	res, err := c.HTTP.Do(req)
 	if err != nil {
+		// A cancelled call is the gateway stopping, not Conductor failing.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return &APIError{Message: fmt.Sprintf("Could not reach Conductor (%v).", err)}
 	}
 	defer res.Body.Close()
@@ -323,6 +329,15 @@ func (c *Client) SetSessionArchived(ctx context.Context, sessionID string, archi
 
 func (c *Client) SetWorkspaceArchived(ctx context.Context, workspaceID string, archived bool) error {
 	return c.post(ctx, "/v0/workspaces/"+url.PathEscape(workspaceID)+"/"+archiveVerb(archived), nil)
+}
+
+// SetWorkspaceSection files a workspace in a section, or in none when sectionID is empty.
+func (c *Client) SetWorkspaceSection(ctx context.Context, workspaceID, sectionID string) error {
+	body := map[string]any{"sectionId": nil}
+	if sectionID != "" {
+		body["sectionId"] = sectionID
+	}
+	return c.do(ctx, http.MethodPut, "/v0/workspaces/"+url.PathEscape(workspaceID)+"/section", nil, body, nil)
 }
 
 func archiveVerb(archived bool) string {

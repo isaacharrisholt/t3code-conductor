@@ -530,6 +530,45 @@ func TestSettlingArchivesTheSessionThenTheWorkspace(t *testing.T) {
 	}
 }
 
+// A hide rule for every section leaves pins alone, and pins travel both ways: Conductor's
+// Pinned section shows as pinned threads, and pinning in T3 files the workspace there.
+func TestPinsFollowConductorsPinnedSection(t *testing.T) {
+	e := newEnv(t, config.HideRule{Section: "*"})
+	e.fake.Pin("ws-archie")
+	e.poll()
+	c := e.connect()
+	pinned := func() map[string]bool {
+		t.Helper()
+		shell := c.subscribe("orchestration.subscribeShell", map[string]any{})
+		out := map[string]bool{}
+		for _, th := range shell.next()["snapshot"].(map[string]any)["threads"].([]any) {
+			row := th.(map[string]any)
+			out[row["id"].(string)] = row["pinnedAt"] != nil
+		}
+		return out
+	}
+	dispatch := func(kind, threadID string) {
+		t.Helper()
+		exit := c.call("orchestration.dispatchCommand", map[string]any{"type": kind, "commandId": "cmd-" + kind, "threadId": threadID})
+		if exit["_tag"] != "Success" {
+			t.Fatalf("%s = %s", kind, mustJSON(exit))
+		}
+	}
+
+	if got := pinned(); !got["sess-archie"] || got["sess-1"] {
+		t.Fatalf("pinned = %v, want only sess-archie", got)
+	}
+	dispatch("thread.unpin", "sess-archie")
+	dispatch("thread.pin", "sess-1")
+	if e.fake.SectionOf("ws-archie") != "" || e.fake.SectionOf("ws-1") != "Pinned" {
+		t.Fatalf("sections: ws-archie %q, ws-1 %q", e.fake.SectionOf("ws-archie"), e.fake.SectionOf("ws-1"))
+	}
+	e.poll()
+	if got := pinned(); got["sess-archie"] || !got["sess-1"] {
+		t.Fatalf("pinned after the swap = %v, want only sess-1", got)
+	}
+}
+
 func TestLaunchingAThread(t *testing.T) {
 	e := newEnv(t)
 	c := e.connect()

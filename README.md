@@ -48,7 +48,7 @@ matches. Matching ignores case.
 [[hide]]
 section = "Archie"
 
-# Everything in any section.
+# Everything in any section except Pinned. Name "Pinned" to hide pins too.
 [[hide]]
 section = "*"
 
@@ -108,7 +108,8 @@ New threads: in a project's new-thread draft, choose **Conductor** under **Run o
 worktree** creates a Conductor workspace from the branch you pick, and **Current checkout** one
 from the default branch. **Previous worktree** starts another session in an existing workspace,
 reopening it if it was archived. Branches come from `git ls-remote` on your machine, so the
-picker needs read access to the repository.
+picker needs read access to the repository. When an HTTPS remote refuses, the server tries
+the same repository over SSH.
 
 ## What works
 
@@ -117,6 +118,8 @@ picker needs read access to the repository.
 - Sending, queueing while a turn runs (editable and cancellable until it sends), interrupting.
 - New threads in a new or existing workspace, on any Conductor model, with effort and fast mode.
 - Settling and unsettling, renaming, read state.
+- Pins. A workspace in Conductor's Pinned section shows its threads pinned, and pinning a thread
+  in T3 pins its workspace in Conductor. Pins keep Conductor's order; T3 cannot reorder them.
 - Model favourites, hidden models and model order, kept in the state file and shared by every
   client.
 

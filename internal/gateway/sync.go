@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/isaacharrisholt/t3code-conductor/internal/conductor"
+	"github.com/isaacharrisholt/t3code-conductor/internal/config"
 	"github.com/isaacharrisholt/t3code-conductor/internal/transcript"
 )
 
@@ -183,10 +184,14 @@ func (h *Hub) sweep(ctx context.Context, withProjects bool) error {
 			h.projects[p.ID] = p
 		}
 	}
-	h.sections = map[string]string{}
+	h.sections = map[string]conductor.Section{}
+	h.pinnedSection = conductor.Section{}
 	for _, s := range sections {
+		if s.Kind == pinnedKind {
+			h.pinnedSection = s
+		}
 		for _, id := range s.WorkspaceIDs {
-			h.sections[id] = s.Name
+			h.sections[id] = s
 		}
 	}
 	listed := map[string]bool{}
@@ -198,7 +203,8 @@ func (h *Hub) sweep(ctx context.Context, withProjects bool) error {
 		listed[w.ID] = true
 		// A workspace a hide rule hides whole needs no session list: none of its threads
 		// would show.
-		hidden := h.cfg.HiddenWorkspace(w.Name, h.sections[w.ID])
+		section := h.sections[w.ID]
+		hidden := h.cfg.HiddenWorkspace(config.Session{Workspace: w.Name, Section: section.Name, Pinned: section.Kind == pinnedKind})
 		// A moved workspace is recorded only once its sessions are read, so a sweep that
 		// fails part-way reads the rest next time.
 		old, ok := h.workspaces[w.ID]

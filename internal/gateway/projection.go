@@ -25,6 +25,9 @@ type Thread struct {
 	Pending []Pending
 	// When a T3 client last opened the thread.
 	VisitedAt string
+	// The workspace is in Conductor's Pinned section. Pins belong to workspaces there, so every
+	// thread in one shows pinned.
+	Pinned bool
 	// Set by Stop: queued messages wait until T3 resumes the queue.
 	QueueHeld bool
 	// T3's id for each prompt it sent, by the id Conductor gave the prompt. Conductor keeps
@@ -146,6 +149,11 @@ func (th *Thread) appThread(projectID string) t3.AppThread {
 	}
 	if th.VisitedAt != "" {
 		thread.LastVisitedAt = t3.Ptr(th.VisitedAt)
+	}
+	if th.Pinned {
+		// Conductor does not say when a workspace was pinned; T3 only needs a time to know a
+		// thread is pinned, and orders unordered pins by creation.
+		thread.PinnedAt = t3.Ptr(th.Workspace.CreatedAt)
 	}
 	return thread
 }

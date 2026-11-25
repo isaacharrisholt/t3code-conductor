@@ -190,6 +190,7 @@ type AppThread struct {
 	SettledOverride        *string        `json:"settledOverride,omitempty"`
 	SettledAt              *string        `json:"settledAt,omitempty"`
 	LastVisitedAt          *string        `json:"lastVisitedAt,omitempty"`
+	PinnedAt               *string        `json:"pinnedAt,omitempty"`
 	DeletedAt              *string        `json:"deletedAt"`
 }
 

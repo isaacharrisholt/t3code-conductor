@@ -86,6 +86,8 @@ func (h *Hub) Dispatch(ctx context.Context, payload json.RawMessage) (any, error
 		err = h.setSettled(ctx, sessionID, workspaceID, true)
 	case "thread.unsettle", "thread.unarchive":
 		err = h.setSettled(ctx, sessionID, workspaceID, false)
+	case "thread.pin", "thread.unpin":
+		err = h.setPinned(ctx, workspaceID, c.Type == "thread.pin")
 	case "thread.metadata.update":
 		if c.Title != nil && strings.TrimSpace(*c.Title) != "" {
 			if err = h.api.RenameSession(ctx, sessionID, *c.Title); err == nil {
@@ -194,6 +196,41 @@ func (h *Hub) send(ctx context.Context, c command) error {
 		return err
 	}
 	h.markDirty(c.ThreadID)
+	return nil
+}
+
+// The kind of Conductor's Pinned section.
+const pinnedKind = "pinned"
+
+// setPinned pins or unpins a thread's workspace, the only thing Conductor pins. Every thread in
+// the workspace follows. Unpinning leaves the workspace in no section.
+func (h *Hub) setPinned(ctx context.Context, workspaceID string, pin bool) error {
+	h.mu.Lock()
+	pinned := h.pinnedSection
+	already := h.sections[workspaceID].Kind == pinnedKind
+	h.mu.Unlock()
+	if pin == already {
+		return nil
+	}
+	if pin && pinned.ID == "" {
+		return errors.New("Conductor has no Pinned section to pin to.")
+	}
+	sectionID := ""
+	if pin {
+		sectionID = pinned.ID
+	}
+	if err := h.api.SetWorkspaceSection(ctx, workspaceID, sectionID); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.localGen++
+	if pin {
+		h.sections[workspaceID] = pinned
+	} else {
+		delete(h.sections, workspaceID)
+	}
+	h.publishLocked()
 	return nil
 }
 

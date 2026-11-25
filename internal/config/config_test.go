@@ -15,6 +15,9 @@ func TestHideRules(t *testing.T) {
 	}{
 		{HideRule{Section: "*"}, Session{Section: "Archie"}, true},
 		{HideRule{Section: "*"}, Session{}, false},
+		// "*" leaves pins alone; naming the section still hides them.
+		{HideRule{Section: "*"}, Session{Section: "Pinned", Pinned: true}, false},
+		{HideRule{Section: "pinned"}, Session{Section: "Pinned", Pinned: true}, true},
 		{HideRule{Section: "archie"}, Session{Section: "Archie"}, true},
 		{HideRule{Section: "Archie"}, Session{Section: "Reviews"}, false},
 		{HideRule{TitlePrefix: "[archie]"}, Session{Title: "[Archie] triage"}, true},
@@ -44,7 +47,7 @@ func TestHiddenWorkspace(t *testing.T) {
 		{"fix-login", "", false},
 	}
 	for _, x := range cases {
-		if got := c.HiddenWorkspace(x.workspace, x.section); got != x.hidden {
+		if got := c.HiddenWorkspace(Session{Workspace: x.workspace, Section: x.section}); got != x.hidden {
 			t.Errorf("HiddenWorkspace(%q, %q) = %v, want %v", x.workspace, x.section, got, x.hidden)
 		}
 	}

@@ -30,7 +30,7 @@ type Config struct {
 
 // HideRule matches a session when every field it sets matches. Matching ignores case.
 type HideRule struct {
-	// A Conductor section name, or "*" for any section.
+	// A Conductor section name, or "*" for any section but Pinned.
 	Section string `toml:"section"`
 	// The start of the session's title.
 	TitlePrefix string `toml:"title_prefix"`
@@ -44,11 +44,16 @@ type Session struct {
 	Workspace string
 	// Empty when the workspace is in no section.
 	Section string
+	// The workspace is in Conductor's Pinned section, which "*" leaves alone.
+	Pinned bool
 }
 
 func (r HideRule) Matches(s Session) bool {
 	if r.Section != "" {
-		if s.Section == "" || (r.Section != "*" && !strings.EqualFold(r.Section, s.Section)) {
+		if r.Section == "*" && (s.Section == "" || s.Pinned) {
+			return false
+		}
+		if r.Section != "*" && !strings.EqualFold(r.Section, s.Section) {
 			return false
 		}
 	}
@@ -71,10 +76,11 @@ func (c Config) Hidden(s Session) bool {
 }
 
 // HiddenWorkspace reports whether a rule hides every session in a workspace, whatever its
-// title, so the gateway need not read the workspace's sessions at all.
-func (c Config) HiddenWorkspace(workspace, section string) bool {
+// title, so the gateway need not read the workspace's sessions at all. The session's title is
+// ignored.
+func (c Config) HiddenWorkspace(s Session) bool {
 	for _, rule := range c.Hide {
-		if rule.TitlePrefix == "" && rule.Matches(Session{Workspace: workspace, Section: section}) {
+		if rule.TitlePrefix == "" && rule.Matches(s) {
 			return true
 		}
 	}

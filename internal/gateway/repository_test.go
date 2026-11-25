@@ -20,3 +20,20 @@ func TestRepositoryKeyMatchesT3(t *testing.T) {
 		}
 	}
 }
+
+func TestSSHRemote(t *testing.T) {
+	cases := map[string]string{
+		"https://github.com/acme/gadgets":           "git@github.com:acme/gadgets",
+		"https://github.com/acme/widgets.git":       "git@github.com:acme/widgets.git",
+		"https://gitlab.example.com/group/sub/repo": "git@gitlab.example.com:group/sub/repo",
+		"git@github.com:acme/widgets.git":           "",
+		"https://git.example.com:8443/acme/widgets": "",
+		"https://github.com/":                       "",
+	}
+	for remote, want := range cases {
+		got, ok := sshRemote(remote)
+		if got != want || ok != (want != "") {
+			t.Errorf("sshRemote(%q) = %q, %v; want %q", remote, got, ok, want)
+		}
+	}
+}

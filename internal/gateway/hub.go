@@ -32,11 +32,14 @@ type Hub struct {
 	// Lists a remote's branches; tests replace it.
 	lsRemote func(ctx context.Context, remote string) ([]string, string, error)
 
-	mu         sync.Mutex
-	projects   map[string]conductor.Project
-	sections   map[string]string // workspace id → section name
-	workspaces map[string]conductor.Workspace
-	threads    map[string]*Thread
+	mu       sync.Mutex
+	projects map[string]conductor.Project
+	sections map[string]conductor.Section // by workspace id; a workspace is in one at most
+	// Conductor's Pinned section, which T3's pins file workspaces in. Its workspace list is
+	// not kept up to date: sections is.
+	pinnedSection conductor.Section
+	workspaces    map[string]conductor.Workspace
+	threads       map[string]*Thread
 	// Threads whose status must be read on the next fast poll.
 	dirty map[string]bool
 	// The last Conductor failure of each poll loop ("sweep", "poll"), shown as the providers'
@@ -121,7 +124,7 @@ func NewHub(cfg config.Config, api *conductor.Client, store *Store, log *slog.Lo
 		lsRemote:         lsRemote,
 		refs:             map[string]remoteRefs{},
 		projects:         map[string]conductor.Project{},
-		sections:         map[string]string{},
+		sections:         map[string]conductor.Section{},
 		workspaces:       map[string]conductor.Workspace{},
 		threads:          map[string]*Thread{},
 		dirty:            map[string]bool{},
@@ -152,7 +155,8 @@ func (h *Hub) visibleLocked(th *Thread) bool {
 	return !h.cfg.Hidden(config.Session{
 		Title:     th.title(),
 		Workspace: th.Workspace.Name,
-		Section:   h.sections[th.Workspace.ID],
+		Section:   h.sections[th.Workspace.ID].Name,
+		Pinned:    h.sections[th.Workspace.ID].Kind == pinnedKind,
 	})
 }
 
@@ -212,6 +216,7 @@ func (h *Hub) publishLocked() {
 			continue
 		}
 		th.VisitedAt = visits[id]
+		th.Pinned = h.sections[th.Workspace.ID].Kind == pinnedKind
 		rows[id] = publish(th.Shell(th.Workspace.ProjectID))
 	}
 	for id, row := range rows {

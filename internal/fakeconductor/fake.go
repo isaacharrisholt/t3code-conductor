@@ -43,7 +43,9 @@ type session struct {
 }
 
 func New() *Fake {
-	return &Fake{Now: time.Now, workspaces: map[string]*conductor.Workspace{}, sessions: map[string]*session{}}
+	// Every Conductor account has a Pinned section, empty or not.
+	pinned := conductor.Section{ID: "00000000-0000-4000-8000-000000000001", Name: "Pinned", Kind: "pinned", WorkspaceIDs: []string{}}
+	return &Fake{Now: time.Now, workspaces: map[string]*conductor.Workspace{}, sessions: map[string]*session{}, sections: []conductor.Section{pinned}}
 }
 
 func (f *Fake) stamp() string { return f.Now().UTC().Format("2006-01-02T15:04:05.000Z") }
@@ -62,7 +64,49 @@ func (f *Fake) AddProject(id, name, remote string) {
 func (f *Fake) AddSection(name string, workspaceIDs ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.sections = append(f.sections, conductor.Section{ID: f.id("section"), Name: name, WorkspaceIDs: workspaceIDs})
+	f.sections = append(f.sections, conductor.Section{ID: f.id("section"), Name: name, Kind: "custom", WorkspaceIDs: workspaceIDs})
+}
+
+// Pin moves a workspace into the Pinned section, as pinning it in Conductor does.
+func (f *Fake) Pin(workspaceID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fileWorkspace(workspaceID, f.sections[0].ID)
+}
+
+// SectionOf names the section a workspace is in, or "" for none.
+func (f *Fake) SectionOf(workspaceID string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.sections {
+		for _, id := range s.WorkspaceIDs {
+			if id == workspaceID {
+				return s.Name
+			}
+		}
+	}
+	return ""
+}
+
+// fileWorkspace moves a workspace into one section, or none for an empty id. False when no
+// section has that id.
+func (f *Fake) fileWorkspace(workspaceID, sectionID string) bool {
+	found := sectionID == ""
+	for i := range f.sections {
+		s := &f.sections[i]
+		kept := []string{}
+		for _, id := range s.WorkspaceIDs {
+			if id != workspaceID {
+				kept = append(kept, id)
+			}
+		}
+		if s.ID == sectionID {
+			kept = append(kept, workspaceID)
+			found = true
+		}
+		s.WorkspaceIDs = kept
+	}
+	return found
 }
 
 func (f *Fake) AddWorkspace(id, projectID, name string) {
@@ -215,6 +259,20 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writePage(w, r, out)
+	case r.Method == http.MethodPut && len(parts) == 4 && parts[1] == "workspaces" && parts[3] == "section":
+		var body struct {
+			SectionID *string `json:"sectionId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sectionID := ""
+		if body.SectionID != nil {
+			sectionID = *body.SectionID
+		}
+		if f.workspaces[parts[2]] == nil || !f.fileWorkspace(parts[2], sectionID) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"userMessage": "Not found."})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	case len(parts) == 4 && parts[1] == "workspaces" && (parts[3] == "archive" || parts[3] == "unarchive"):
 		ws := f.workspaces[parts[2]]
 		if ws == nil {

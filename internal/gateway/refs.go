@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"os"
 	"os/exec"
 	"sort"
@@ -49,6 +50,19 @@ func lsRemote(ctx context.Context, remote string) ([]string, string, error) {
 	return branches, defaultBranch, nil
 }
 
+// sshRemote rewrites an HTTPS remote in the SSH form hosts like GitHub also accept.
+func sshRemote(remote string) (string, bool) {
+	u, err := url.Parse(remote)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.Port() != "" {
+		return "", false
+	}
+	path := strings.TrimPrefix(u.Path, "/")
+	if path == "" {
+		return "", false
+	}
+	return "git@" + u.Hostname() + ":" + path, true
+}
+
 // projectOfPath names the project a project root or workspace path belongs to.
 func (h *Hub) projectOfPathLocked(path string) (string, bool) {
 	if id, ok := strings.CutPrefix(path, "conductor://projects/"); ok {
@@ -70,6 +84,11 @@ func (h *Hub) remoteRefs(ctx context.Context, remote string) remoteRefs {
 		return cached
 	}
 	branches, defaultBranch, err := h.lsRemote(ctx, remote)
+	if ssh, ok := sshRemote(remote); err != nil && ok {
+		// Conductor often records a project's remote over HTTPS, which needs credentials many
+		// machines only have for SSH.
+		branches, defaultBranch, err = h.lsRemote(ctx, ssh)
+	}
 	if err != nil || len(branches) == 0 {
 		h.log.Warn("could not list the remote's branches; offering main", "remote", remote, "error", err)
 		branches, defaultBranch = []string{"main"}, "main"
