@@ -70,6 +70,17 @@ func (c Config) Hidden(s Session) bool {
 	return false
 }
 
+// HiddenWorkspace reports whether a rule hides every session in a workspace, whatever its
+// title, so the gateway need not read the workspace's sessions at all.
+func (c Config) HiddenWorkspace(workspace, section string) bool {
+	for _, rule := range c.Hide {
+		if rule.TitlePrefix == "" && rule.Matches(Session{Workspace: workspace, Section: section}) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasPrefixFold(s, prefix string) bool {
 	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }

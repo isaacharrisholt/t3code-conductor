@@ -39,13 +39,18 @@ type Hub struct {
 	threads    map[string]*Thread
 	// Threads whose status must be read on the next fast poll.
 	dirty map[string]bool
-	// The last Conductor failure, shown as the providers' status. Empty when healthy.
-	problem string
+	// The last Conductor failure of each poll loop ("sweep", "poll"), shown as the providers'
+	// status. Each loop keeps its own, so one loop's success never hides the other's failure.
+	problems map[string]string
 	// Counts changes T3 makes in Conductor, so a sweep can tell its lists are older.
 	localGen int
 	// Workspaces whose sessions a sweep read too early, and so must read again.
 	refetch map[string]bool
 	resweep bool
+	// Workspaces a hide rule hides whole, whose sessions are never read.
+	hiddenWorkspaces map[string]bool
+	// No poll calls Conductor before this, after it asked the gateway to slow down.
+	backoffUntil time.Time
 
 	// One sequence for the shell and every thread stream: clients compare a command's result
 	// with either.
@@ -111,20 +116,22 @@ func (s *subscriber) take() (items []any, resync bool) {
 func NewHub(cfg config.Config, api *conductor.Client, store *Store, log *slog.Logger) *Hub {
 	return &Hub{
 		cfg: cfg, api: api, store: store, log: log, now: time.Now,
-		wake:          make(chan struct{}, 1),
-		configChanged: func() {},
-		lsRemote:      lsRemote,
-		refs:          map[string]remoteRefs{},
-		projects:      map[string]conductor.Project{},
-		sections:      map[string]string{},
-		workspaces:    map[string]conductor.Workspace{},
-		threads:       map[string]*Thread{},
-		dirty:         map[string]bool{},
-		refetch:       map[string]bool{},
-		shellRows:     map[string]published[t3.ThreadShell]{},
-		shellProjects: map[string]published[t3.Project]{},
-		shellSubs:     map[*subscriber]struct{}{},
-		open:          map[string]*openThread{},
+		wake:             make(chan struct{}, 1),
+		configChanged:    func() {},
+		lsRemote:         lsRemote,
+		refs:             map[string]remoteRefs{},
+		projects:         map[string]conductor.Project{},
+		sections:         map[string]string{},
+		workspaces:       map[string]conductor.Workspace{},
+		threads:          map[string]*Thread{},
+		dirty:            map[string]bool{},
+		refetch:          map[string]bool{},
+		problems:         map[string]string{},
+		hiddenWorkspaces: map[string]bool{},
+		shellRows:        map[string]published[t3.ThreadShell]{},
+		shellProjects:    map[string]published[t3.Project]{},
+		shellSubs:        map[*subscriber]struct{}{},
+		open:             map[string]*openThread{},
 	}
 }
 

@@ -593,11 +593,32 @@ func TestLaunchingAThread(t *testing.T) {
 
 // A sweep that fails part-way must read the remaining workspaces next time, not take them as
 // already read.
+// A sweep reads sessions only where a thread could show: not in workspaces a hide rule hides
+// whole, nor in ones archived long ago.
+func TestSweepSkipsHiddenAndLongArchivedWorkspaces(t *testing.T) {
+	e := newEnv(t, config.HideRule{Section: "Archie"})
+	e.fake.AddWorkspace("ws-old", "proj-1", "old-fix")
+	e.fake.AddSession("sess-old", "ws-old", "Old fix", "Fix it")
+	e.fake.ArchiveWorkspace("ws-old", time.Now().Add(-10*24*time.Hour))
+	e.fake.AddWorkspace("ws-done", "proj-1", "done-fix")
+	e.fake.AddSession("sess-done", "ws-done", "Done fix", "Fix it")
+	e.fake.ArchiveWorkspace("ws-done", time.Now().Add(-time.Hour))
+	e.poll()
+	read := map[string]bool{}
+	for _, call := range e.fake.Calls {
+		read[call] = true
+	}
+	for ws, want := range map[string]bool{"ws-1": true, "ws-done": true, "ws-archie": false, "ws-old": false} {
+		if got := read["GET /v0/workspaces/"+ws+"/sessions"]; got != want {
+			t.Errorf("sessions of %s read = %v, want %v", ws, got, want)
+		}
+	}
+}
+
 func TestSweepThatFailsPartWayCatchesUpNextTime(t *testing.T) {
-	failed := false
+	var failed atomic.Bool
 	e := newEnvWith(t, func(w http.ResponseWriter, r *http.Request) bool {
-		if !failed && strings.HasSuffix(r.URL.Path, "/workspaces/ws-archie/sessions") {
-			failed = true
+		if strings.HasSuffix(r.URL.Path, "/workspaces/ws-archie/sessions") && failed.CompareAndSwap(false, true) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return true
 		}

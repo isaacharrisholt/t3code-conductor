@@ -31,6 +31,25 @@ func TestHideRules(t *testing.T) {
 	}
 }
 
+func TestHiddenWorkspace(t *testing.T) {
+	c := Config{Hide: []HideRule{{Section: "Archie"}, {Section: "*", TitlePrefix: "Nightly"}, {WorkspacePrefix: "bot-"}}}
+	cases := []struct {
+		workspace, section string
+		hidden             bool
+	}{
+		{"fix-login", "archie", true},
+		{"bot-sweep", "", true},
+		// A title rule hides some of a workspace's sessions, never the whole workspace.
+		{"fix-login", "Reviews", false},
+		{"fix-login", "", false},
+	}
+	for _, x := range cases {
+		if got := c.HiddenWorkspace(x.workspace, x.section); got != x.hidden {
+			t.Errorf("HiddenWorkspace(%q, %q) = %v, want %v", x.workspace, x.section, got, x.hidden)
+		}
+	}
+}
+
 func TestLoadRefusesMistakes(t *testing.T) {
 	t.Setenv("CONDUCTOR_API_KEY", "")
 	dir := t.TempDir()

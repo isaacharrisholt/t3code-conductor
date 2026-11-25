@@ -72,6 +72,15 @@ func (f *Fake) AddWorkspace(id, projectID, name string) {
 	f.workspaces[id] = &conductor.Workspace{ID: id, ProjectID: projectID, Name: name, State: "ready", RepoURL: "", CreatedAt: now, LastActivityAt: now}
 }
 
+// ArchiveWorkspace archives a workspace whose last activity was at a given time.
+func (f *Fake) ArchiveWorkspace(id string, lastActivity time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	w := f.workspaces[id]
+	w.State = "archived"
+	w.LastActivityAt = lastActivity.UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
 func (f *Fake) appendMessage(s *session, kind string, content any) {
 	raw, _ := json.Marshal(content)
 	s.messages = append(s.messages, conductor.Message{
@@ -232,9 +241,13 @@ func (f *Fake) sortedSessions() []*session {
 
 func (f *Fake) listWorkspaces(r *http.Request) []conductor.Workspace {
 	includeArchived := r.URL.Query().Get("includeArchived") == "true"
+	since, _ := time.Parse(time.RFC3339, r.URL.Query().Get("since"))
 	var out []conductor.Workspace
 	for _, w := range f.workspaces {
 		if w.State == "archived" && !includeArchived {
+			continue
+		}
+		if last, _ := time.Parse(time.RFC3339Nano, w.LastActivityAt); last.Before(since) {
 			continue
 		}
 		out = append(out, *w)

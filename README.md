@@ -125,7 +125,9 @@ picker needs read access to the repository.
 T3 Code greys out what this server does not back. Conductor's API has no diffs, files,
 terminals, branch pushes or approvals, so the changes panel, file browser, terminal and git
 actions stay empty. A session keeps the model it started with. Sessions cannot be deleted,
-forked, rolled back or snoozed. Settings that configure T3's own server (providers, worktrees,
+forked, rolled back or snoozed. A thread whose workspace was archived more than two days ago
+drops out of T3's settled list, which keeps the server from reading the thousands an automated
+agent can leave behind. Settings that configure T3's own server (providers, worktrees,
 background work, usage sources) are refused with a message, since the gateway has none of those.
 
 ## T3 Code versions

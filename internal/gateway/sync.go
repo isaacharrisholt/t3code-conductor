@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/isaacharrisholt/t3code-conductor/internal/conductor"
@@ -15,43 +16,58 @@ import (
 const (
 	sweepInterval = 30 * time.Second
 	fastInterval  = 3 * time.Second
-	// Workspaces idle for longer than this are left out, which keeps the first sweep small.
-	recentWindow = 30 * 24 * time.Hour
+	// Archived workspaces are listed only this far back: long enough to reopen a thread settled
+	// recently, short of the thousands an automated agent leaves behind.
+	archivedWindow = 2 * 24 * time.Hour
+	// How many workspaces' sessions a sweep reads at once.
+	sweepConcurrency = 6
 	// A workspace active this recently may have a working session, so its statuses are read.
 	liveWindow = 10 * time.Minute
 	// Projects rarely change, so most sweeps reuse the last list.
 	projectsEvery = 10
 )
 
-// Run polls Conductor until ctx ends.
+// Run polls Conductor until ctx ends. Sweeps and fast polls run on loops of their own, so a
+// long sweep never holds up the replies of a running turn. A rate limit pauses both.
 func (h *Hub) Run(ctx context.Context) {
-	var backoffUntil time.Time
+	go h.sweepLoop(ctx)
+	h.fastLoop(ctx)
+}
+
+func (h *Hub) sweepLoop(ctx context.Context) {
 	sweeps := 0
-	nextSweep := time.Time{}
+	for {
+		delay := sweepInterval
+		if h.waitForBackoff(ctx) {
+			err := h.sweep(ctx, sweeps%projectsEvery == 0)
+			h.recordOutcome("sweep", err)
+			h.mu.Lock()
+			resweep := h.resweep
+			h.resweep = false
+			h.mu.Unlock()
+			switch {
+			case err != nil:
+				delay = 0 // waitForBackoff spaces the retry
+			case resweep:
+				delay = fastInterval
+			default:
+				sweeps++
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (h *Hub) fastLoop(ctx context.Context) {
 	ticker := time.NewTicker(fastInterval)
 	defer ticker.Stop()
 	for {
-		if now := h.now(); now.After(backoffUntil) {
-			var err error
-			if !now.Before(nextSweep) {
-				err = h.sweep(ctx, sweeps%projectsEvery == 0)
-				if err == nil {
-					h.mu.Lock()
-					resweep := h.resweep
-					h.resweep = false
-					h.mu.Unlock()
-					if resweep {
-						nextSweep = now
-					} else {
-						sweeps++
-						nextSweep = now.Add(sweepInterval)
-					}
-				}
-			}
-			if err == nil {
-				err = h.fastPoll(ctx)
-			}
-			backoffUntil = h.recordOutcome(err)
+		if h.waitForBackoff(ctx) {
+			h.recordOutcome("poll", h.fastPoll(ctx))
 		}
 		select {
 		case <-ctx.Done():
@@ -62,15 +78,31 @@ func (h *Hub) Run(ctx context.Context) {
 	}
 }
 
-// recordOutcome shows a Conductor failure as the providers' status and says how long to wait.
-func (h *Hub) recordOutcome(err error) time.Time {
+// waitForBackoff waits out a backoff Conductor asked for; false when ctx ended first.
+func (h *Hub) waitForBackoff(ctx context.Context) bool {
+	h.mu.Lock()
+	until := h.backoffUntil
+	h.mu.Unlock()
+	if wait := until.Sub(h.now()); wait > 0 {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(wait):
+		}
+	}
+	return ctx.Err() == nil
+}
+
+// recordOutcome shows a poll loop's Conductor failure as the providers' status, and holds both
+// loops back for as long as the failure calls for.
+func (h *Hub) recordOutcome(loop string, err error) {
 	problem := ""
 	wait := time.Duration(0)
 	var apiErr *conductor.APIError
 	switch {
 	case err == nil:
 	case errors.Is(err, context.Canceled):
-		return time.Time{}
+		return
 	case errors.As(err, &apiErr) && apiErr.Status == 429:
 		wait = max(apiErr.RetryAfter, 10*time.Second)
 	case errors.As(err, &apiErr) && apiErr.Status == 401:
@@ -84,12 +116,22 @@ func (h *Hub) recordOutcome(err error) time.Time {
 		h.log.Warn("conductor poll failed", "error", err, "retryIn", wait)
 	}
 	h.mu.Lock()
-	if h.problem != problem {
-		h.problem = problem
-		h.configChanged()
+	defer h.mu.Unlock()
+	if h.problems[loop] != problem {
+		shown := h.problemLocked()
+		h.problems[loop] = problem
+		if h.problemLocked() != shown {
+			h.configChanged()
+		}
 	}
-	h.mu.Unlock()
-	return h.now().Add(wait)
+	if until := h.now().Add(wait); until.After(h.backoffUntil) {
+		h.backoffUntil = until
+	}
+}
+
+// problemLocked is the failure shown as the providers' status; empty when Conductor is healthy.
+func (h *Hub) problemLocked() string {
+	return firstNonEmpty(h.problems["sweep"], h.problems["poll"])
 }
 
 // sweep reads recent workspaces and the sessions of those that moved. Lists read before a
@@ -110,10 +152,23 @@ func (h *Hub) sweep(ctx context.Context, withProjects bool) error {
 	if err != nil {
 		return err
 	}
-	// Archived workspaces are listed too: their sessions show as settled, and can be unsettled.
-	workspaces, err := h.api.ListWorkspaces(ctx, conductor.WorkspaceQuery{Since: h.now().Add(-recentWindow), IncludeArchived: true})
+	workspaces, err := h.api.ListWorkspaces(ctx, conductor.WorkspaceQuery{})
 	if err != nil {
 		return err
+	}
+	// Recently archived workspaces too: their sessions show as settled, and can be unsettled.
+	archived, err := h.api.ListWorkspaces(ctx, conductor.WorkspaceQuery{Since: h.now().Add(-archivedWindow), IncludeArchived: true})
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, w := range workspaces {
+		seen[w.ID] = true
+	}
+	for _, w := range archived {
+		if !seen[w.ID] {
+			workspaces = append(workspaces, w)
+		}
 	}
 
 	h.mu.Lock()
@@ -141,11 +196,21 @@ func (h *Hub) sweep(ctx context.Context, withProjects bool) error {
 			continue
 		}
 		listed[w.ID] = true
+		// A workspace a hide rule hides whole needs no session list: none of its threads
+		// would show.
+		hidden := h.cfg.HiddenWorkspace(w.Name, h.sections[w.ID])
 		// A moved workspace is recorded only once its sessions are read, so a sweep that
 		// fails part-way reads the rest next time.
-		if old, ok := h.workspaces[w.ID]; !ok || h.refetch[w.ID] || old.LastActivityAt != w.LastActivityAt || old.State != w.State || old.Name != w.Name {
+		old, ok := h.workspaces[w.ID]
+		switch {
+		case hidden:
+			h.workspaces[w.ID] = w
+			h.removeWorkspaceThreadsLocked(w.ID)
+			h.hiddenWorkspaces[w.ID] = true
+		case !ok || h.refetch[w.ID] || h.hiddenWorkspaces[w.ID] || old.LastActivityAt != w.LastActivityAt || old.State != w.State || old.Name != w.Name:
+			delete(h.hiddenWorkspaces, w.ID)
 			moved = append(moved, w)
-		} else {
+		default:
 			h.workspaces[w.ID] = w
 		}
 	}
@@ -153,32 +218,70 @@ func (h *Hub) sweep(ctx context.Context, withProjects bool) error {
 		if !listed[id] {
 			delete(h.workspaces, id)
 			delete(h.refetch, id)
+			delete(h.hiddenWorkspaces, id)
 			h.removeWorkspaceThreadsLocked(id)
 		}
 	}
 	h.publishLocked()
 	h.mu.Unlock()
 
-	for _, w := range moved {
-		h.mu.Lock()
-		gen := h.localGen
-		h.mu.Unlock()
-		sessions, err := h.api.ListWorkspaceSessions(ctx, w.ID)
-		if err != nil {
-			return err
-		}
-		h.mu.Lock()
-		if h.localGen != gen {
-			h.refetch[w.ID] = true
-			h.resweep = true
-		} else {
-			h.applySessionsLocked(w, sessions)
-			h.workspaces[w.ID] = w
-			delete(h.refetch, w.ID)
-			h.publishLocked()
-		}
-		h.mu.Unlock()
+	return h.readSessions(ctx, moved)
+}
+
+// readSessions reads the session lists of moved workspaces, a few at a time. The first error
+// stops the rest, which the next sweep reads since their workspaces stay unrecorded.
+func (h *Hub) readSessions(ctx context.Context, moved []conductor.Workspace) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	work := make(chan conductor.Workspace)
+	errs := make(chan error, sweepConcurrency)
+	var wg sync.WaitGroup
+	for range min(sweepConcurrency, len(moved)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for w := range work {
+				if err := h.readWorkspaceSessions(ctx, w); err != nil {
+					errs <- err
+					cancel()
+					return
+				}
+			}
+		}()
 	}
+feed:
+	for _, w := range moved {
+		select {
+		case work <- w:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(work)
+	wg.Wait()
+	close(errs)
+	return <-errs
+}
+
+func (h *Hub) readWorkspaceSessions(ctx context.Context, w conductor.Workspace) error {
+	h.mu.Lock()
+	gen := h.localGen
+	h.mu.Unlock()
+	sessions, err := h.api.ListWorkspaceSessions(ctx, w.ID)
+	if err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.localGen != gen {
+		h.refetch[w.ID] = true
+		h.resweep = true
+		return nil
+	}
+	h.applySessionsLocked(w, sessions)
+	h.workspaces[w.ID] = w
+	delete(h.refetch, w.ID)
+	h.publishLocked()
 	return nil
 }
 

@@ -214,7 +214,7 @@ func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) config(r *http.Request) t3.ServerConfig {
 	s.hub.mu.Lock()
-	problem := s.hub.problem
+	problem := s.hub.problemLocked()
 	s.hub.mu.Unlock()
 	home, _ := os.UserHomeDir()
 	return t3.ServerConfig{
