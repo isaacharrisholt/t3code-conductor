@@ -34,8 +34,12 @@ type AuthDescriptor struct {
 type AuthSession struct {
 	Authenticated bool           `json:"authenticated"`
 	Auth          AuthDescriptor `json:"auth"`
-	Scopes        []string       `json:"scopes,omitempty"`
-	SessionMethod string         `json:"sessionMethod,omitempty"`
+	// Legacy subset of the grant; Permissions is the whole of it.
+	Scopes        []string `json:"scopes,omitempty"`
+	Permissions   []string `json:"permissions,omitempty"`
+	SessionMethod string   `json:"sessionMethod,omitempty"`
+	SessionID     string   `json:"sessionId,omitempty"`
+	ExpiresAt     string   `json:"expiresAt,omitempty"`
 }
 
 type AccessToken struct {

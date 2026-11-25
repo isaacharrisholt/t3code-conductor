@@ -86,6 +86,24 @@ t3code-conductor --public-url https://my-machine.my-tailnet.ts.net:8443
 Anyone who can reach it can try a pairing code, so only do this while the codes are the only way
 in: each is 12 random characters, works once and lasts 15 minutes.
 
+### T3 Connect
+
+T3 Connect reaches the server from any network, through a Cloudflare tunnel T3 Connect
+provisions. From a T3 Code client that is paired with the server by link and signed in to
+T3 Connect, open **Settings → Environments**, choose this environment and turn on T3 Connect.
+Your other devices signed in to the same T3 Connect account then see it.
+
+- The server runs `cloudflared` itself. If none is installed, T3 Code offers to install the release
+  it pins, which the server downloads into `~/.config/t3code-conductor/tools`. Set
+  `T3CODE_CLOUDFLARED_PATH` to use another copy.
+- `listen` must be a loopback address (the default) or `0.0.0.0`, since the tunnel connects to
+  the server on `127.0.0.1`.
+- The link survives restarts: the server rejoins its tunnel when it starts. Turning T3 Connect off
+  in T3 Code unlinks it.
+- The environment counts towards your T3 Connect plan's environment limit.
+- Devices signed in through T3 Connect can use threads and see the link, but only a client paired
+  by link can turn T3 Connect on or off.
+
 New threads: in a project's new-thread draft, choose **Conductor** under **Run on**. **New
 worktree** creates a Conductor workspace from the branch you pick, and **Current checkout** one
 from the default branch. **Previous worktree** starts another session in an existing workspace,

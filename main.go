@@ -90,14 +90,18 @@ func run() error {
 	printLink := func(link string) {
 		fmt.Printf("\nPair a T3 Code client: paste this link into Add environment (it works once):\n  %s\n\n", link)
 	}
-	server := gateway.NewServer(hub, cfg.Listen, log, printLink)
+	server := gateway.NewServer(hub, cfg.Listen, filepath.Join(dir, "tools"), log, printLink)
 
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
 	}
 	httpServer := &http.Server{Handler: server.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	server.SetBoundAddr(listener.Addr().String())
 	go hub.Run(ctx)
+	// Rejoin T3 Connect's tunnel if the gateway was linked before it restarted.
+	server.Connect().Start()
+	defer server.Connect().Stop()
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)

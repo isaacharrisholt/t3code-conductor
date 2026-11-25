@@ -2,15 +2,14 @@ package gateway
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 
@@ -24,59 +23,43 @@ import (
 // Version is set at build time; it shows as the environment's server version in T3 Code.
 var Version = "dev"
 
-const (
-	accessTokenType    = "urn:ietf:params:oauth:token-type:access_token"
-	bootstrapTokenType = "urn:t3:params:oauth:token-type:environment-bootstrap"
-	pairingAlphabet    = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-	pairingCodeLength  = 12
-	pairingCodeTTL     = 15 * time.Minute
-	ticketTTL          = 30 * time.Second
-	// Paired clients keep their token until they are removed from the state file.
-	tokenLifetime = 10 * 365 * 24 * time.Hour
-)
-
-// The scopes the gateway backs. T3 greys out controls whose scope is withheld, so a feature
-// Conductor lacks never looks live.
-var grantedScopes = []string{"orchestration:read", "orchestration:operate"}
-
 type Server struct {
 	hub      *Hub
 	log      *slog.Logger
 	listen   string
 	onPaired func(link string)
+	// The address the gateway actually listens on; T3 Connect's tunnel points at it.
+	boundAddr string
+	connect   *Connect
 
-	mu      sync.Mutex
-	codes   map[string]time.Time
-	tickets map[string]time.Time
+	mu           sync.Mutex
+	codes        map[string]time.Time
+	tickets      map[string]wsTicket
+	connectCodes map[string]connectCredential
+	sessions     map[string]*connectSession
+	dpopReplay   replayGuard
 
 	configSubs map[*subscriber]struct{}
 }
 
-func NewServer(hub *Hub, listen string, log *slog.Logger, onPairingLink func(link string)) *Server {
+// NewServer makes the gateway's HTTP server. toolsDir is where it installs cloudflared for
+// T3 Connect.
+func NewServer(hub *Hub, listen, toolsDir string, log *slog.Logger, onPairingLink func(link string)) *Server {
 	s := &Server{
 		hub: hub, log: log, listen: listen, onPaired: onPairingLink,
-		codes: map[string]time.Time{}, tickets: map[string]time.Time{}, configSubs: map[*subscriber]struct{}{},
+		codes: map[string]time.Time{}, tickets: map[string]wsTicket{}, configSubs: map[*subscriber]struct{}{},
+		connectCodes: map[string]connectCredential{}, sessions: map[string]*connectSession{},
 	}
+	s.connect = newConnect(s, log, toolsDir)
 	hub.configChanged = s.pushConfig
 	return s
 }
 
-// PairingLink makes a one-time pairing code and the link T3 Code's "add environment" dialog
-// takes. A code works once, within its lifetime.
-func (s *Server) PairingLink(origin string) string {
-	b := make([]byte, pairingCodeLength)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
-	}
-	for i := range b {
-		b[i] = pairingAlphabet[int(b[i])%len(pairingAlphabet)]
-	}
-	code := string(b)
-	s.mu.Lock()
-	s.codes[code] = time.Now().Add(pairingCodeTTL)
-	s.mu.Unlock()
-	return origin + "/pair#token=" + code
-}
+// SetBoundAddr records where the gateway listens, which T3 Connect's tunnel points at.
+func (s *Server) SetBoundAddr(addr string) { s.boundAddr = addr }
+
+// Connect is the server's T3 Connect link.
+func (s *Server) Connect() *Connect { return s.connect }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -86,6 +69,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/websocket-ticket", s.ticket)
 	mux.HandleFunc("POST /api/auth/websocket-ticket/{use}", s.ticket)
 	mux.HandleFunc("GET /ws", s.websocket)
+	mux.HandleFunc("POST /api/connect/link-proof", s.linkProof)
+	mux.HandleFunc("POST /api/connect/relay-config", s.relayConfig)
+	mux.HandleFunc("GET /api/connect/link-state", s.linkStateHandler)
+	mux.HandleFunc("POST /api/connect/reachability", s.reachabilityHandler)
+	mux.HandleFunc("POST /api/connect/unlink", s.unlink)
+	mux.HandleFunc("POST /api/connect/preferences", s.preferences)
+	mux.HandleFunc("POST /api/connect/live-activity-preference", s.liveActivityPreference)
+	mux.HandleFunc("POST /api/t3-connect/health", s.connectHealth)
+	mux.HandleFunc("POST /api/t3-connect/mint-credential", s.connectMint)
 	mux.HandleFunc("GET /pair", s.pairPage)
 	mux.HandleFunc("GET /{$}", s.pairPage)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -120,12 +112,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-func authInvalid(w http.ResponseWriter, reason string) {
-	writeJSON(w, http.StatusUnauthorized, map[string]string{
-		"_tag": "EnvironmentAuthInvalidError", "code": "auth_invalid", "reason": reason, "traceId": randomToken(8),
-	})
 }
 
 func (s *Server) environment() t3.Descriptor {
@@ -164,7 +150,7 @@ func platformArch() string {
 	return "other"
 }
 
-func (s *Server) authDescriptor(r *http.Request) t3.AuthDescriptor {
+func (s *Server) authDescriptor() t3.AuthDescriptor {
 	policy := "remote-reachable"
 	if host, _, err := net.SplitHostPort(s.listen); err == nil {
 		if ip := net.ParseIP(host); (ip != nil && ip.IsLoopback()) || host == "localhost" {
@@ -174,52 +160,13 @@ func (s *Server) authDescriptor(r *http.Request) t3.AuthDescriptor {
 	return t3.AuthDescriptor{
 		Policy:            policy,
 		BootstrapMethods:  []string{"one-time-token"},
-		SessionMethods:    []string{"bearer-access-token"},
+		SessionMethods:    []string{"bearer-access-token", "dpop-access-token"},
 		SessionCookieName: "t3code_conductor_session",
 	}
 }
 
 func (s *Server) descriptor(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.environment())
-}
-
-func (s *Server) token(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil {
-		authInvalid(w, "missing_credential")
-		return
-	}
-	code := strings.ToUpper(strings.TrimSpace(r.PostForm.Get("subject_token")))
-	switch r.PostForm.Get("subject_token_type") {
-	case bootstrapTokenType:
-		s.mu.Lock()
-		expiry, ok := s.codes[code]
-		delete(s.codes, code)
-		s.mu.Unlock()
-		if !ok || time.Now().After(expiry) {
-			authInvalid(w, "invalid_credential")
-			return
-		}
-	default:
-		authInvalid(w, "invalid_credential")
-		return
-	}
-	label := firstNonEmpty(r.PostForm.Get("client_label"), r.PostForm.Get("client_os"), "T3 Code")
-	token, err := s.hub.store.AddClient(label, s.hub.nowString())
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{
-			"_tag": "EnvironmentInternalError", "code": "internal_error", "reason": "access_token_issuance_failed", "traceId": randomToken(8),
-		})
-		return
-	}
-	s.log.Info("paired a client", "label", label)
-	if s.onPaired != nil {
-		// The code is spent; offer a fresh one for the next device.
-		s.onPaired(s.PairingLink(s.origin(r)))
-	}
-	writeJSON(w, http.StatusOK, t3.AccessToken{
-		AccessToken: token, IssuedTokenType: accessTokenType, TokenType: "Bearer",
-		ExpiresIn: tokenLifetime.Seconds(), Scope: strings.Join(grantedScopes, " "),
-	})
 }
 
 // origin is where the client that made r reaches the gateway. A proxy in front, such as
@@ -236,59 +183,13 @@ func (s *Server) origin(r *http.Request) string {
 	return "http://" + host
 }
 
-func bearer(r *http.Request) string {
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok {
-		return ""
-	}
-	return strings.TrimSpace(token)
-}
-
-func (s *Server) authorised(r *http.Request) bool {
-	token := bearer(r)
-	return token != "" && s.hub.store.KnowsToken(token)
-}
-
-func (s *Server) session(w http.ResponseWriter, r *http.Request) {
-	state := t3.AuthSession{Auth: s.authDescriptor(r)}
-	if s.authorised(r) {
-		state.Authenticated = true
-		state.Scopes = grantedScopes
-		state.SessionMethod = "bearer-access-token"
-	}
-	writeJSON(w, http.StatusOK, state)
-}
-
-func (s *Server) ticket(w http.ResponseWriter, r *http.Request) {
-	if !s.authorised(r) {
-		authInvalid(w, "invalid_credential")
-		return
-	}
-	ticket := randomToken(24)
-	expires := time.Now().Add(ticketTTL)
-	s.mu.Lock()
-	s.tickets[ticket] = expires
-	for t, e := range s.tickets {
-		if time.Now().After(e) {
-			delete(s.tickets, t)
-		}
-	}
-	s.mu.Unlock()
-	writeJSON(w, http.StatusOK, t3.WebSocketTicket{Ticket: ticket, ExpiresAt: expires.UTC().Format(time.RFC3339Nano)})
-}
-
 func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if q.Get("orchestrationProtocol") != fmt.Sprint(t3.OrchestrationProtocolVersion) {
 		http.Error(w, "This server speaks orchestration protocol 2.", http.StatusUpgradeRequired)
 		return
 	}
-	ticket := q.Get("wsTicket")
-	s.mu.Lock()
-	expiry, ok := s.tickets[ticket]
-	delete(s.tickets, ticket)
-	s.mu.Unlock()
-	if !ok || time.Now().After(expiry) {
+	if !s.spendTicket(r) {
 		authInvalid(w, "invalid_credential")
 		return
 	}
@@ -312,7 +213,7 @@ func (s *Server) config(r *http.Request) t3.ServerConfig {
 	home, _ := os.UserHomeDir()
 	return t3.ServerConfig{
 		Environment:           s.environment(),
-		Auth:                  s.authDescriptor(r),
+		Auth:                  s.authDescriptor(),
 		Cwd:                   firstNonEmpty(home, "/"),
 		KeybindingsConfigPath: firstNonEmpty(home, "/") + "/.config/t3code-conductor/keybindings.json",
 		Keybindings:           []any{},
@@ -356,7 +257,10 @@ func (s *Server) rpcGroup(r *http.Request) *rpc.Group {
 				defer hub.mu.Unlock()
 				return map[string]any{"schemaVersion": 2, "snapshotSequence": hub.seq, "projects": []any{}, "threads": []any{}}, nil
 			},
-			"vcs.listRefs":                  hub.ListRefs,
+			"vcs.listRefs": hub.ListRefs,
+			"cloud.getRelayClientStatus": func(context.Context, json.RawMessage) (any, error) {
+				return s.connect.tunnel.relayClientStatus(), nil
+			},
 			"orchestration.dispatchCommand": hub.Dispatch,
 			"orchestration.launchThread":    hub.Launch,
 			"orchestration.getThreadProjection": func(ctx context.Context, payload json.RawMessage) (any, error) {
@@ -400,6 +304,19 @@ func (s *Server) rpcGroup(r *http.Request) *rpc.Group {
 						sub.take()
 					}
 				}
+			},
+			"cloud.installRelayClient": func(ctx context.Context, _ json.RawMessage, emit func(...any) error) error {
+				err := s.connect.tunnel.install(ctx, func(stage string) {
+					_ = emit(map[string]string{"type": "progress", "stage": stage})
+				})
+				var failed *installError
+				if errors.As(err, &failed) {
+					return rpc.Fail(map[string]string{"_tag": "RelayClientInstallFailedError", "reason": failed.reason, "message": failed.message})
+				}
+				if err != nil {
+					return err
+				}
+				return emit(map[string]any{"type": "complete", "status": s.connect.tunnel.relayClientStatus()})
 			},
 			"subscribeServerLifecycle": func(ctx context.Context, _ json.RawMessage, emit func(...any) error) error {
 				env := s.environment()

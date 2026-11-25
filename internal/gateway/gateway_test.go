@@ -67,9 +67,11 @@ func newEnvWith(t *testing.T, intercept interceptor, hide ...config.HideRule) *e
 	hub.lsRemote = func(context.Context, string) ([]string, string, error) {
 		return []string{"feature/login", "main", "release"}, "main", nil
 	}
-	server := NewServer(hub, cfg.Listen, log, nil)
+	server := NewServer(hub, cfg.Listen, t.TempDir(), log, nil)
 	gw := httptest.NewServer(server.Handler())
 	t.Cleanup(gw.Close)
+	server.SetBoundAddr(gw.Listener.Addr().String())
+	t.Cleanup(server.Connect().Stop)
 	e := &env{t: t, fake: fake, hub: hub, server: server, http: gw}
 	if intercept == nil {
 		e.poll()

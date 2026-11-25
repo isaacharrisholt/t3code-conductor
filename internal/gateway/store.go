@@ -26,6 +26,38 @@ type storeData struct {
 	Visits map[string]string `json:"visits"`
 	// Sessions Conductor opened with a new workspace, which the gateway archived and never shows.
 	Skipped []string `json:"skippedSessions,omitempty"`
+	// The environment's T3 Connect identity. Kept across relinks: the relay refuses a linked
+	// environment that comes back with another key.
+	SigningKey *SigningKey `json:"signingKey,omitempty"`
+	// Set while the environment is linked to T3 Connect.
+	Connect *ConnectLink `json:"connect,omitempty"`
+}
+
+type SigningKey struct {
+	PrivateKey string `json:"privateKey"`
+	PublicKey  string `json:"publicKey"`
+}
+
+// ConnectLink is what the relay handed over when the environment was linked.
+type ConnectLink struct {
+	CloudUserID           string `json:"cloudUserId"`
+	RelayURL              string `json:"relayUrl"`
+	RelayIssuer           string `json:"relayIssuer"`
+	EnvironmentCredential string `json:"environmentCredential"`
+	MintPublicKey         string `json:"mintPublicKey"`
+	// Nil for a link without a managed tunnel.
+	Runtime                  *RuntimeConfig `json:"runtime,omitempty"`
+	HoldWebhooksWhileOffline bool           `json:"holdWebhooksWhileOffline,omitempty"`
+	// Set when the relay refused the environment's credential.
+	Revoked bool `json:"revoked,omitempty"`
+}
+
+// RuntimeConfig is how cloudflared joins the environment's managed tunnel.
+type RuntimeConfig struct {
+	ProviderKind   string `json:"providerKind"`
+	ConnectorToken string `json:"connectorToken"`
+	TunnelID       string `json:"tunnelId,omitempty"`
+	TunnelName     string `json:"tunnelName,omitempty"`
 }
 
 type PairedClient struct {
@@ -161,4 +193,45 @@ func (s *Store) Skipped(sessionID string) bool {
 		}
 	}
 	return false
+}
+
+// Key returns the environment's Connect signing key, making it the first time.
+func (s *Store) Key() (SigningKey, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data.SigningKey == nil {
+		private, public, err := newSigningKeyPEM()
+		if err != nil {
+			return SigningKey{}, err
+		}
+		s.data.SigningKey = &SigningKey{PrivateKey: private, PublicKey: public}
+		if err := s.saveLocked(); err != nil {
+			s.data.SigningKey = nil
+			return SigningKey{}, err
+		}
+	}
+	return *s.data.SigningKey, nil
+}
+
+// ConnectLink returns a copy of the link, or nil when the environment is not linked.
+func (s *Store) ConnectLink() *ConnectLink {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data.Connect == nil {
+		return nil
+	}
+	link := *s.data.Connect
+	if link.Runtime != nil {
+		runtime := *link.Runtime
+		link.Runtime = &runtime
+	}
+	return &link
+}
+
+// UpdateConnectLink changes the link under the store's lock; change may set it to nil.
+func (s *Store) UpdateConnectLink(change func(link **ConnectLink)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	change(&s.data.Connect)
+	return s.saveLocked()
 }
