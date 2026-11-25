@@ -29,9 +29,13 @@ func (h *Hub) vcsLocal(cwd string) map[string]any {
 	}
 	status["isRepo"] = true
 	status["hasPrimaryRemote"] = h.projects[projectID].GitRemote != ""
+	// T3 compares checkout roots to tell a worktree from the project's own checkout.
+	root := projectRoot(projectID)
 	if workspaceID, ok := workspaceIDOf(cwd); ok {
 		status["refName"] = h.workspaces[workspaceID].Name
+		root = workspacePath(workspaceID)
 	}
+	status["workingTree"].(map[string]any)["rootPath"] = root
 	return status
 }
 

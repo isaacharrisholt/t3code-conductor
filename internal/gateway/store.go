@@ -24,6 +24,9 @@ type storeData struct {
 	Clients       []PairedClient `json:"clients"`
 	// When a T3 client last opened each thread, for unread state.
 	Visits map[string]string `json:"visits"`
+	// Where T3 placed each pinned thread among the pins. Conductor pins workspaces but keeps no
+	// order, so the order lives here; whether a thread is pinned comes from Conductor.
+	PinOrder map[string]string `json:"pinOrder,omitempty"`
 	// Sessions Conductor opened with a new workspace, which the gateway archived and never shows.
 	Skipped []string `json:"skippedSessions,omitempty"`
 	// The environment's T3 Connect identity. Kept across relinks: the relay refuses a linked
@@ -86,6 +89,9 @@ func OpenStore(path string) (*Store, error) {
 	}
 	if s.data.Visits == nil {
 		s.data.Visits = map[string]string{}
+	}
+	if s.data.PinOrder == nil {
+		s.data.PinOrder = map[string]string{}
 	}
 	return s, s.saveLocked()
 }
@@ -165,6 +171,28 @@ func (s *Store) Visits() map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+func (s *Store) PinOrder() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string, len(s.data.PinOrder))
+	for k, v := range s.data.PinOrder {
+		out[k] = v
+	}
+	return out
+}
+
+// SetPinOrder places a thread among the pins; an empty key forgets its place.
+func (s *Store) SetPinOrder(threadID, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if key == "" {
+		delete(s.data.PinOrder, threadID)
+	} else {
+		s.data.PinOrder[threadID] = key
+	}
+	return s.saveLocked()
 }
 
 // SetVisit records a visit; an empty time marks the thread unread.

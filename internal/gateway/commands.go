@@ -31,6 +31,8 @@ type command struct {
 	Attachments []attachmentRef `json:"attachments"`
 	Title       *string         `json:"title"`
 	VisitedAt   string          `json:"visitedAt"`
+	// Where a pinned thread goes among the pins.
+	OrderKey string `json:"orderKey"`
 	// Stop holds the queue until the person resumes it.
 	HoldQueue bool `json:"holdQueue"`
 }
@@ -90,6 +92,14 @@ func (h *Hub) Dispatch(ctx context.Context, payload json.RawMessage) (any, error
 		err = h.setSettled(ctx, sessionID, workspaceID, false)
 	case "thread.pin", "thread.unpin":
 		err = h.setPinned(ctx, workspaceID, c.Type == "thread.pin")
+		if err == nil {
+			// T3 places a new pin; an unpinned thread forgets its place.
+			err = h.store.SetPinOrder(c.ThreadID, c.OrderKey)
+			h.update(c.ThreadID, func(*Thread) {})
+		}
+	case "thread.pin.reorder":
+		err = h.store.SetPinOrder(c.ThreadID, c.OrderKey)
+		h.update(c.ThreadID, func(*Thread) {})
 	case "thread.metadata.update":
 		if c.Title != nil && strings.TrimSpace(*c.Title) != "" {
 			if err = h.api.RenameSession(ctx, sessionID, *c.Title); err == nil {

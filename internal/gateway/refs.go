@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/isaacharrisholt/t3code-conductor/internal/conductor"
 )
 
 // Conductor does not list a repository's branches, so the base-branch picker reads them from
@@ -100,7 +102,40 @@ func (h *Hub) remoteRefs(ctx context.Context, remote string) remoteRefs {
 	return refs
 }
 
-// ListRefs answers the base-branch picker with the remote's branches, default first.
+// worktreesLocked lists a project's Conductor workspaces as T3 sees worktrees: live ones with a
+// thread T3 may see, most recently active first, one per branch.
+func (h *Hub) worktreesLocked(projectID string) []conductor.Workspace {
+	byID := map[string]conductor.Workspace{}
+	for _, th := range h.threads {
+		w, ok := h.workspaces[th.Workspace.ID]
+		if ok && w.ProjectID == projectID && w.State != "archived" && h.visibleLocked(th) {
+			byID[w.ID] = w
+		}
+	}
+	var out []conductor.Workspace
+	for _, w := range byID {
+		out = append(out, w)
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].LastActivityAt != out[b].LastActivityAt {
+			return out[a].LastActivityAt > out[b].LastActivityAt
+		}
+		return out[a].ID < out[b].ID
+	})
+	seen := map[string]bool{}
+	kept := out[:0]
+	for _, w := range out {
+		if !seen[w.Name] {
+			seen[w.Name] = true
+			kept = append(kept, w)
+		}
+	}
+	return kept
+}
+
+// ListRefs answers the branch picker. Each Conductor workspace shows as a branch checked out in
+// a worktree, which T3 offers to start a thread in; the remote's branches, default first, are
+// the bases for a new workspace.
 func (h *Hub) ListRefs(ctx context.Context, payload json.RawMessage) (any, error) {
 	var in struct {
 		Cwd   string `json:"cwd"`
@@ -114,23 +149,32 @@ func (h *Hub) ListRefs(ctx context.Context, payload json.RawMessage) (any, error
 	h.mu.Lock()
 	projectID, ok := h.projectOfPathLocked(in.Cwd)
 	remote := h.projects[projectID].GitRemote
+	worktrees := h.worktreesLocked(projectID)
 	h.mu.Unlock()
 	if !ok || remote == "" {
 		return empty, nil
 	}
 	refs := h.remoteRefs(ctx, remote)
 	var out []map[string]any
-	add := func(name string) {
+	add := func(name string, worktreePath any, current bool) {
 		if in.Query == "" || strings.Contains(strings.ToLower(name), strings.ToLower(in.Query)) {
-			out = append(out, map[string]any{"name": name, "current": false, "isDefault": name == refs.defaultBranch, "worktreePath": nil})
+			out = append(out, map[string]any{"name": name, "current": current, "isDefault": name == refs.defaultBranch, "worktreePath": worktreePath})
 		}
 	}
-	if refs.defaultBranch != "" {
-		add(refs.defaultBranch)
+	checkedOut := map[string]bool{}
+	for _, w := range worktrees {
+		checkedOut[w.Name] = true
+	}
+	if refs.defaultBranch != "" && !checkedOut[refs.defaultBranch] {
+		add(refs.defaultBranch, nil, false)
+	}
+	for _, w := range worktrees {
+		path := workspacePath(w.ID)
+		add(w.Name, path, path == in.Cwd)
 	}
 	for _, name := range refs.branches {
-		if name != refs.defaultBranch {
-			add(name)
+		if name != refs.defaultBranch && !checkedOut[name] {
+			add(name, nil, false)
 		}
 	}
 	total := len(out)

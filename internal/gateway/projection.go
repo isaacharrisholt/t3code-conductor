@@ -28,6 +28,8 @@ type Thread struct {
 	// The workspace is in Conductor's Pinned section. Pins belong to workspaces there, so every
 	// thread in one shows pinned.
 	Pinned bool
+	// Where T3 placed the thread among the pins; empty when it never placed it.
+	PinOrderKey string
 	// Set by Stop: queued messages wait until T3 resumes the queue.
 	QueueHeld bool
 	// T3's id for each prompt it sent, by the id Conductor gave the prompt. Conductor keeps
@@ -155,6 +157,9 @@ func (th *Thread) appThread(projectID string) t3.AppThread {
 		// Conductor does not say when a workspace was pinned; T3 only needs a time to know a
 		// thread is pinned, and orders unordered pins by creation.
 		thread.PinnedAt = t3.Ptr(th.Workspace.CreatedAt)
+		if th.PinOrderKey != "" {
+			thread.PinOrderKey = t3.Ptr(th.PinOrderKey)
+		}
 	}
 	return thread
 }

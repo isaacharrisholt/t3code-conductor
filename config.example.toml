@@ -14,7 +14,7 @@ api_key = ""
 # label = "Conductor"
 
 # Sessions matching any rule never reach T3 Code. A rule matches when every field it sets
-# matches; matching ignores case. Fields: section ("*" for any section but Pinned), title_prefix,
-# workspace_prefix.
+# matches; matching ignores case. Fields: section (one of your Conductor sections, or "*" for
+# any), pinned (true for pinned workspaces), title_prefix, workspace_prefix.
 [[hide]]
 section = "Archie"

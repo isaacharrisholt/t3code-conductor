@@ -41,16 +41,21 @@ The config lives at `~/.config/t3code-conductor/config.toml` (or `$XDG_CONFIG_HO
 
 Hide rules keep sessions out of T3 Code entirely, such as the ones an automated agent works in.
 A session is hidden when any rule matches it, and a rule matches when every field it sets
-matches. Matching ignores case.
+matches. Matching ignores case. `section` matches the sections you made in Conductor; pinned
+workspaces are matched by `pinned` instead.
 
 ```toml
 # Everything in the "Archie" section.
 [[hide]]
 section = "Archie"
 
-# Everything in any section except Pinned. Name "Pinned" to hide pins too.
+# Everything in any of your sections. Pinned workspaces still show.
 [[hide]]
 section = "*"
+
+# Pinned workspaces.
+[[hide]]
+pinned = true
 
 # Sessions whose title starts with "[bot]".
 [[hide]]
@@ -104,10 +109,11 @@ Your other devices signed in to the same T3 Connect account then see it.
 - Devices signed in through T3 Connect can use threads and see the link, but only a client paired
   by link can turn T3 Connect on or off.
 
-New threads: in a project's new-thread draft, choose **Conductor** under **Run on**. **New
-worktree** creates a Conductor workspace from the branch you pick, and **Current checkout** one
-from the default branch. **Previous worktree** starts another session in an existing workspace,
-reopening it if it was archived. Branches come from `git ls-remote` on your machine, so the
+Each Conductor workspace is a worktree in T3. In a project's new-thread draft, the branch
+picker lists the project's workspaces as branches checked out in worktrees; pick one to start
+another session in it. **New worktree** creates a Conductor workspace from the branch you pick,
+and **Current checkout** one from the default branch. **Previous worktree** starts a session in
+the last workspace used, reopening it if it was archived. Branches come from `git ls-remote` on your machine, so the
 picker needs read access to the repository. When an HTTPS remote refuses, the server tries
 the same repository over SSH.
 
@@ -118,13 +124,13 @@ the same repository over SSH.
 - Sending, queueing while a turn runs (editable and cancellable until it sends), interrupting.
 - Images and files attached to messages, including a new thread's first one. The server holds an
   upload until its message is sent, then hands it to Conductor, which puts it in the workspace
-  for the agent. Attachments are a Conductor preview feature; an account without it gets
-  Conductor's refusal when sending. Unsent uploads are dropped after a week.
+  for the agent. Unsent uploads are dropped after a week.
 - New threads in a new or existing workspace, on any Conductor model, with effort and fast mode.
   While Conductor prepares a new workspace, the thread shows its setup.
 - Settling and unsettling, renaming, read state.
 - Pins. A workspace in Conductor's Pinned section shows its threads pinned, and pinning a thread
-  in T3 pins its workspace in Conductor. Pins keep Conductor's order; T3 cannot reorder them.
+  in T3 pins its workspace in Conductor, so every thread in it pins together. Unpinning leaves
+  the workspace in no section. The order you give pins in T3 is kept in the state file.
 - Model favourites, hidden models and model order, kept in the state file and shared by every
   client.
 

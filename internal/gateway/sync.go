@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/isaacharrisholt/t3code-conductor/internal/conductor"
-	"github.com/isaacharrisholt/t3code-conductor/internal/config"
 	"github.com/isaacharrisholt/t3code-conductor/internal/transcript"
 )
 
@@ -206,8 +205,7 @@ func (h *Hub) sweep(ctx context.Context, withProjects bool) error {
 		listed[w.ID] = true
 		// A workspace a hide rule hides whole needs no session list: none of its threads
 		// would show.
-		section := h.sections[w.ID]
-		hidden := h.cfg.HiddenWorkspace(config.Session{Workspace: w.Name, Section: section.Name, Pinned: section.Kind == pinnedKind})
+		hidden := h.cfg.HiddenWorkspace(h.placeLocked(w))
 		// A moved workspace is recorded only once its sessions are read, so a sweep that
 		// fails part-way reads the rest next time.
 		old, ok := h.workspaces[w.ID]

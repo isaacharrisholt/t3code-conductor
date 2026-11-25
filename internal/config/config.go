@@ -30,8 +30,11 @@ type Config struct {
 
 // HideRule matches a session when every field it sets matches. Matching ignores case.
 type HideRule struct {
-	// A Conductor section name, or "*" for any section but Pinned.
+	// One of your Conductor sections by name, or "*" for any of them. Pinned is not a section
+	// here; Pinned below matches it.
 	Section string `toml:"section"`
+	// Pinned workspaces.
+	Pinned bool `toml:"pinned"`
 	// The start of the session's title.
 	TitlePrefix string `toml:"title_prefix"`
 	// The start of the workspace's name.
@@ -42,20 +45,19 @@ type HideRule struct {
 type Session struct {
 	Title     string
 	Workspace string
-	// Empty when the workspace is in no section.
+	// The custom section the workspace is in; empty when it is in none, or pinned.
 	Section string
-	// The workspace is in Conductor's Pinned section, which "*" leaves alone.
-	Pinned bool
+	Pinned  bool
 }
 
 func (r HideRule) Matches(s Session) bool {
 	if r.Section != "" {
-		if r.Section == "*" && (s.Section == "" || s.Pinned) {
+		if s.Section == "" || (r.Section != "*" && !strings.EqualFold(r.Section, s.Section)) {
 			return false
 		}
-		if r.Section != "*" && !strings.EqualFold(r.Section, s.Section) {
-			return false
-		}
+	}
+	if r.Pinned && !s.Pinned {
+		return false
 	}
 	if r.TitlePrefix != "" && !hasPrefixFold(s.Title, r.TitlePrefix) {
 		return false

@@ -191,6 +191,7 @@ type AppThread struct {
 	SettledAt              *string        `json:"settledAt,omitempty"`
 	LastVisitedAt          *string        `json:"lastVisitedAt,omitempty"`
 	PinnedAt               *string        `json:"pinnedAt,omitempty"`
+	PinOrderKey            *string        `json:"pinOrderKey,omitempty"`
 	DeletedAt              *string        `json:"deletedAt"`
 }
 

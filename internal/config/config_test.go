@@ -16,8 +16,12 @@ func TestHideRules(t *testing.T) {
 		{HideRule{Section: "*"}, Session{Section: "Archie"}, true},
 		{HideRule{Section: "*"}, Session{}, false},
 		// "*" leaves pins alone; naming the section still hides them.
-		{HideRule{Section: "*"}, Session{Section: "Pinned", Pinned: true}, false},
-		{HideRule{Section: "pinned"}, Session{Section: "Pinned", Pinned: true}, true},
+		// Pins are not a section: only pinned = true matches them.
+		{HideRule{Section: "*"}, Session{Pinned: true}, false},
+		{HideRule{Section: "Pinned"}, Session{Pinned: true}, false},
+		{HideRule{Pinned: true}, Session{Pinned: true}, true},
+		{HideRule{Pinned: true}, Session{Section: "Archie"}, false},
+		{HideRule{Pinned: true, TitlePrefix: "WIP"}, Session{Pinned: true, Title: "Release"}, false},
 		{HideRule{Section: "archie"}, Session{Section: "Archie"}, true},
 		{HideRule{Section: "Archie"}, Session{Section: "Reviews"}, false},
 		{HideRule{TitlePrefix: "[archie]"}, Session{Title: "[Archie] triage"}, true},

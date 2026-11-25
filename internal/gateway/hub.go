@@ -165,12 +165,23 @@ func (h *Hub) visibleLocked(th *Thread) bool {
 	if _, ok := h.projects[th.Workspace.ProjectID]; !ok {
 		return false
 	}
-	return !h.cfg.Hidden(config.Session{
-		Title:     th.title(),
-		Workspace: th.Workspace.Name,
-		Section:   h.sections[th.Workspace.ID].Name,
-		Pinned:    h.sections[th.Workspace.ID].Kind == pinnedKind,
-	})
+	place := h.placeLocked(th.Workspace)
+	place.Title = th.title()
+	return !h.cfg.Hidden(place)
+}
+
+// placeLocked is where a workspace sits, as hide rules see it: in one of the account's own
+// sections, pinned, or neither. A section without a kind counts as the account's own, since
+// Conductor's API may leave the kind out.
+func (h *Hub) placeLocked(w conductor.Workspace) config.Session {
+	place := config.Session{Workspace: w.Name}
+	switch s := h.sections[w.ID]; s.Kind {
+	case pinnedKind:
+		place.Pinned = true
+	case "custom", "":
+		place.Section = s.Name
+	}
+	return place
 }
 
 func (h *Hub) visibleThreadLocked(id string) (*Thread, bool) {
@@ -203,6 +214,7 @@ func (h *Hub) shellSnapshotLocked() t3.ShellSnapshot {
 // publishLocked sends every subscriber what changed since the last call.
 func (h *Hub) publishLocked() {
 	visits := h.store.Visits()
+	pinOrder := h.store.PinOrder()
 	var events []any
 	reset := false
 
@@ -230,6 +242,7 @@ func (h *Hub) publishLocked() {
 		}
 		th.VisitedAt = visits[id]
 		th.Pinned = h.sections[th.Workspace.ID].Kind == pinnedKind
+		th.PinOrderKey = pinOrder[id]
 		rows[id] = publish(th.Shell(th.Workspace.ProjectID))
 	}
 	for id, row := range rows {

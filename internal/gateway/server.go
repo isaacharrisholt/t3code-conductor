@@ -137,6 +137,7 @@ func (s *Server) environment() t3.Descriptor {
 			"inlineMessageContext":  true,
 			"threadSettlement":      true,
 			"threadPinning":         true,
+			"threadPinReorder":      true,
 			"threadVisitedTracking": true,
 		},
 	}

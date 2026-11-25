@@ -539,25 +539,38 @@ func TestSettlingArchivesTheSessionThenTheWorkspace(t *testing.T) {
 }
 
 // A hide rule for every section leaves pins alone, and pins travel both ways: Conductor's
-// Pinned section shows as pinned threads, and pinning in T3 files the workspace there.
+// Pinned section shows as pinned threads, and pinning in T3 files the workspace there. T3's
+// order for the pins is kept by the gateway.
 func TestPinsFollowConductorsPinnedSection(t *testing.T) {
 	e := newEnv(t, config.HideRule{Section: "*"})
 	e.fake.Pin("ws-archie")
 	e.poll()
 	c := e.connect()
-	pinned := func() map[string]bool {
+	rows := func() map[string]map[string]any {
 		t.Helper()
 		shell := c.subscribe("orchestration.subscribeShell", map[string]any{})
-		out := map[string]bool{}
+		out := map[string]map[string]any{}
 		for _, th := range shell.next()["snapshot"].(map[string]any)["threads"].([]any) {
 			row := th.(map[string]any)
-			out[row["id"].(string)] = row["pinnedAt"] != nil
+			out[row["id"].(string)] = row
 		}
 		return out
 	}
-	dispatch := func(kind, threadID string) {
+	pinned := func() map[string]bool {
 		t.Helper()
-		exit := c.call("orchestration.dispatchCommand", map[string]any{"type": kind, "commandId": "cmd-" + kind, "threadId": threadID})
+		out := map[string]bool{}
+		for id, row := range rows() {
+			out[id] = row["pinnedAt"] != nil
+		}
+		return out
+	}
+	dispatch := func(kind, threadID string, extra ...string) {
+		t.Helper()
+		command := map[string]any{"type": kind, "commandId": "cmd-" + kind, "threadId": threadID}
+		if len(extra) > 0 {
+			command["orderKey"] = extra[0]
+		}
+		exit := c.call("orchestration.dispatchCommand", command)
 		if exit["_tag"] != "Success" {
 			t.Fatalf("%s = %s", kind, mustJSON(exit))
 		}
@@ -567,13 +580,20 @@ func TestPinsFollowConductorsPinnedSection(t *testing.T) {
 		t.Fatalf("pinned = %v, want only sess-archie", got)
 	}
 	dispatch("thread.unpin", "sess-archie")
-	dispatch("thread.pin", "sess-1")
+	dispatch("thread.pin", "sess-1", "m")
 	if e.fake.SectionOf("ws-archie") != "" || e.fake.SectionOf("ws-1") != "Pinned" {
 		t.Fatalf("sections: ws-archie %q, ws-1 %q", e.fake.SectionOf("ws-archie"), e.fake.SectionOf("ws-1"))
 	}
 	e.poll()
 	if got := pinned(); got["sess-archie"] || !got["sess-1"] {
 		t.Fatalf("pinned after the swap = %v, want only sess-1", got)
+	}
+	if key := rows()["sess-1"]["pinOrderKey"]; key != "m" {
+		t.Fatalf("pin order = %v, want m", key)
+	}
+	dispatch("thread.pin.reorder", "sess-1", "c")
+	if key := rows()["sess-1"]["pinOrderKey"]; key != "c" {
+		t.Fatalf("pin order after a move = %v, want c", key)
 	}
 }
 
@@ -613,10 +633,10 @@ func TestLaunchingAThread(t *testing.T) {
 		t.Fatalf("thread = %s", mustJSON(thread))
 	}
 
-	// The base-branch picker lists the remote's branches, default first.
-	refs := c.call("vcs.listRefs", map[string]any{"cwd": projectRoot("proj-1")})["value"].(map[string]any)["refs"].([]any)
-	if first := refs[0].(map[string]any); len(refs) != 3 || first["name"] != "main" || first["isDefault"] != true {
-		t.Fatalf("refs = %s", mustJSON(refs))
+	// The branch picker lists the default branch, then each workspace as a branch checked out
+	// in a worktree, then the remote's other branches.
+	if got := refNames(c, projectRoot("proj-1")); got != "main fix-login@ws-1 archie-nightly@ws-archie feature/login release" {
+		t.Fatalf("refs = %s", got)
 	}
 
 	fresh := launch("thread-b", map[string]any{"type": "worktree", "baseRef": "origin/main"})
@@ -808,14 +828,38 @@ func TestPreflightWithoutOriginIsAllowed(t *testing.T) {
 	}
 }
 
+// refNames lists the branch picker's entries for a path, each worktree's after an @.
+func refNames(c *client, cwd string) string {
+	c.t.Helper()
+	var names []string
+	for _, r := range c.call("vcs.listRefs", map[string]any{"cwd": cwd})["value"].(map[string]any)["refs"].([]any) {
+		ref := r.(map[string]any)
+		name := ref["name"].(string)
+		if path, ok := ref["worktreePath"].(string); ok {
+			id, _ := workspaceIDOf(path)
+			name += "@" + id
+		}
+		names = append(names, name)
+	}
+	return strings.Join(names, " ")
+}
+
 // Requests about a thread's checkout get answers T3 can show: the workspace's branch, and empty
-// device and clone lists.
+// device and clone lists. Hidden workspaces stay out of the branch picker.
 func TestCheckoutRequestsAnswer(t *testing.T) {
-	e := newEnv(t)
+	e := newEnv(t, config.HideRule{Section: "Archie"})
 	c := e.connect()
+	if got := refNames(c, workspacePath("ws-1")); got != "main fix-login@ws-1 feature/login release" {
+		t.Fatalf("refs = %s", got)
+	}
 	status := c.call("vcs.refreshStatus", map[string]any{"cwd": workspacePath("ws-1")})
 	if status["_tag"] != "Success" || status["value"].(map[string]any)["refName"] != "fix-login" {
 		t.Fatalf("refreshStatus = %s", mustJSON(status))
+	}
+	// T3 tells a worktree from the project's checkout by their roots.
+	project := c.call("vcs.refreshStatus", map[string]any{"cwd": projectRoot("proj-1")})["value"].(map[string]any)
+	if root := project["workingTree"].(map[string]any)["rootPath"]; root != projectRoot("proj-1") {
+		t.Fatalf("project root = %v", root)
 	}
 	if local := c.subscribe("subscribeVcsStatus", map[string]any{"cwd": workspacePath("ws-1")}).next()["local"].(map[string]any); local["refName"] != "fix-login" {
 		t.Fatalf("vcs status = %s", mustJSON(local))
