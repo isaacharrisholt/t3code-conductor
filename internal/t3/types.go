@@ -216,8 +216,18 @@ type ThreadShell struct {
 	ItemCount                 int             `json:"itemCount"`
 	VisibleItemCount          int             `json:"visibleItemCount"`
 	// Required on the shell row, though optional on the projection's thread.
-	SettledOverride *string `json:"settledOverride"`
-	SettledAt       *string `json:"settledAt"`
+	SettledOverride        *string          `json:"settledOverride"`
+	SettledAt              *string          `json:"settledAt"`
+	PendingBackgroundTasks []BackgroundTask `json:"pendingBackgroundTasks,omitempty"`
+}
+
+// BackgroundTask is work an agent left running. One the agent waits on is "awaited", and T3
+// shows its thread waiting.
+type BackgroundTask struct {
+	TaskID      string  `json:"taskId"`
+	Kind        string  `json:"kind"` // command | monitor | subagent | background_task
+	Description *string `json:"description,omitempty"`
+	Awaited     *bool   `json:"awaited,omitempty"`
 }
 
 type ShellSnapshot struct {
@@ -285,21 +295,22 @@ type NativeRef struct {
 }
 
 type ProviderThread struct {
-	ID                        string     `json:"id"`
-	Driver                    string     `json:"driver"`
-	ProviderInstanceID        string     `json:"providerInstanceId"`
-	ProviderSessionID         *string    `json:"providerSessionId"`
-	AppThreadID               *string    `json:"appThreadId"`
-	OwnerNodeID               *string    `json:"ownerNodeId"`
-	NativeThreadRef           *NativeRef `json:"nativeThreadRef"`
-	NativeConversationHeadRef any        `json:"nativeConversationHeadRef"`
-	Status                    string     `json:"status"`
-	FirstRunOrdinal           *int       `json:"firstRunOrdinal"`
-	LastRunOrdinal            *int       `json:"lastRunOrdinal"`
-	HandoffIDs                []string   `json:"handoffIds"`
-	ForkedFrom                any        `json:"forkedFrom"`
-	CreatedAt                 string     `json:"createdAt"`
-	UpdatedAt                 string     `json:"updatedAt"`
+	ID                        string           `json:"id"`
+	Driver                    string           `json:"driver"`
+	ProviderInstanceID        string           `json:"providerInstanceId"`
+	ProviderSessionID         *string          `json:"providerSessionId"`
+	AppThreadID               *string          `json:"appThreadId"`
+	OwnerNodeID               *string          `json:"ownerNodeId"`
+	NativeThreadRef           *NativeRef       `json:"nativeThreadRef"`
+	NativeConversationHeadRef any              `json:"nativeConversationHeadRef"`
+	Status                    string           `json:"status"`
+	FirstRunOrdinal           *int             `json:"firstRunOrdinal"`
+	LastRunOrdinal            *int             `json:"lastRunOrdinal"`
+	HandoffIDs                []string         `json:"handoffIds"`
+	ForkedFrom                any              `json:"forkedFrom"`
+	CreatedAt                 string           `json:"createdAt"`
+	UpdatedAt                 string           `json:"updatedAt"`
+	PendingBackgroundTasks    []BackgroundTask `json:"pendingBackgroundTasks,omitempty"`
 }
 
 type Message struct {

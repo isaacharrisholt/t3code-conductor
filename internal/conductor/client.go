@@ -544,3 +544,56 @@ func (c *Client) GetAttachment(ctx context.Context, sessionID, attachmentID stri
 	err := c.do(ctx, http.MethodGet, "/v0/sessions/"+url.PathEscape(sessionID)+"/attachments/"+url.PathEscape(attachmentID), nil, nil, &out)
 	return out, err
 }
+
+// ListLatestMessages reads the end of a transcript: its last page of messages and the one
+// before. Conductor lists messages oldest first and gives no count, so the last page is found
+// with one-message probes: doubling the page until one is past the end, then halving the gap.
+func (c *Client) ListLatestMessages(ctx context.Context, sessionID string) ([]Message, error) {
+	path := "/v0/sessions/" + url.PathEscape(sessionID) + "/messages"
+	read := func(n, limit int) ([]Message, error) {
+		q := url.Values{"limit": {strconv.Itoa(limit)}, "offset": {strconv.Itoa(n * pageSize)}}
+		var result page[Message]
+		err := c.do(ctx, http.MethodGet, path, q, nil, &result)
+		return result.Data, err
+	}
+	exists := func(page int) (bool, error) {
+		found, err := read(page, 1)
+		return len(found) > 0, err
+	}
+	if ok, err := exists(0); err != nil || !ok {
+		return nil, err
+	}
+	// last holds messages; past does not.
+	last, past := 0, 1
+	for {
+		ok, err := exists(past)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		last, past = past, past*2
+	}
+	for past-last > 1 {
+		mid := (last + past) / 2
+		ok, err := exists(mid)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			last = mid
+		} else {
+			past = mid
+		}
+	}
+	var out []Message
+	for n := max(last-1, 0); n <= last; n++ {
+		found, err := read(n, pageSize)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, found...)
+	}
+	return out, nil
+}

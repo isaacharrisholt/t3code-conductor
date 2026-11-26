@@ -246,8 +246,33 @@ func (f *Fake) AddSession(id, workspaceID, name string, prompts ...string) {
 	s := &session{Session: conductor.Session{ID: id, Name: name, Model: "opus-5-5-1m", Effort: "high"}, workspaceID: workspaceID, status: "idle"}
 	f.sessions[id] = s
 	for _, prompt := range prompts {
-		f.appendAnswer(s, f.appendPrompt(s, prompt, nil), prompt)
+		s.turnID = f.appendPrompt(s, prompt, nil)
+		f.appendAnswer(s, s.turnID, prompt)
 	}
+}
+
+// Background records the commands an idle session's agent left running, as Claude lists them
+// whenever they change. None means they all finished.
+func (f *Fake) Background(sessionID string, descriptions ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.sessions[sessionID]
+	tasks := []any{}
+	for _, d := range descriptions {
+		tasks = append(tasks, map[string]any{"task_id": f.id("task"), "task_type": "local_bash", "description": d})
+	}
+	f.agent(s, s.turnID, map[string]any{"type": "system", "subtype": "background_tasks_changed", "tasks": tasks})
+}
+
+// Wake starts a turn the agent begins itself, as when background work it waits on finishes.
+// Conductor files it under the last prompt. Finish ends it.
+func (f *Fake) Wake(sessionID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.sessions[sessionID]
+	f.agent(s, s.turnID, map[string]any{"type": "system", "subtype": "session_state_changed", "state": "running"})
+	f.agent(s, s.turnID, map[string]any{"type": "command_lifecycle", "state": "started", "wakeup_source": "schedule_wakeup"})
+	s.status = "working"
 }
 
 // Finish ends a session's running turn with an answer.

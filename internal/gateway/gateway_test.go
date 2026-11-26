@@ -991,6 +991,8 @@ func TestLongTranscriptsLoadWholeAndOnce(t *testing.T) {
 	}
 	e.fake.AddSession("sess-long", "ws-1", "Long session", prompts...)
 	e.poll()
+	// The poll read the transcript's end for the sidebar; what follows is opening it.
+	before := len(e.fake.Calls)
 
 	gaveUp, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -1011,7 +1013,7 @@ func TestLongTranscriptsLoadWholeAndOnce(t *testing.T) {
 		t.Fatalf("loaded %d messages, %d prompts: first %q", messages, len(users), users[0])
 	}
 	reads := 0
-	for _, call := range e.fake.Calls {
+	for _, call := range e.fake.Calls[before:] {
 		if call == "GET /v0/sessions/sess-long/messages" {
 			reads++
 		}
@@ -1102,5 +1104,53 @@ func TestCommandsRetryAfterARateLimit(t *testing.T) {
 	}
 	if !limited.Load() {
 		t.Fatal("the archive was never turned away")
+	}
+}
+
+// shellRow is a thread's row in a fresh shell snapshot.
+func shellRow(e *env, threadID string) map[string]any {
+	e.t.Helper()
+	for _, th := range e.connect().subscribe("orchestration.subscribeShell", map[string]any{}).next()["snapshot"].(map[string]any)["threads"].([]any) {
+		if row := th.(map[string]any); row["id"] == threadID {
+			return row
+		}
+	}
+	e.t.Fatalf("no row for %s", threadID)
+	return nil
+}
+
+// An agent can leave work running between turns and start a turn of its own when it is done.
+// Conductor shows such a session as still working; so does T3, from the end of a transcript
+// no client has opened.
+func TestThreadsWaitingOnBackgroundWork(t *testing.T) {
+	e := newEnv(t)
+	e.fake.Background("sess-1", "Heartbeat: check back in 55 minutes")
+	e.poll()
+	row := shellRow(e, "sess-1")
+	tasks, _ := row["pendingBackgroundTasks"].([]any)
+	if len(tasks) != 1 {
+		t.Fatalf("row = %s", mustJSON(row))
+	}
+	if task := tasks[0].(map[string]any); task["kind"] != "command" || task["awaited"] != true || task["description"] != "Heartbeat: check back in 55 minutes" {
+		t.Fatalf("task = %s", mustJSON(task))
+	}
+	e.hub.mu.Lock()
+	partial := e.hub.threads["sess-1"].Partial
+	e.hub.mu.Unlock()
+	if !partial {
+		t.Fatal("the unopened thread's transcript was read whole")
+	}
+
+	e.fake.Wake("sess-1")
+	e.poll()
+	if row := shellRow(e, "sess-1"); row["status"] != "running" || row["activeRunId"] == nil {
+		t.Fatalf("woken row = %s", mustJSON(row))
+	}
+
+	e.fake.Background("sess-1")
+	e.fake.Finish("sess-1")
+	e.poll()
+	if row := shellRow(e, "sess-1"); row["status"] != "completed" || row["pendingBackgroundTasks"] != nil {
+		t.Fatalf("finished row = %s", mustJSON(row))
 	}
 }

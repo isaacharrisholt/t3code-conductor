@@ -115,7 +115,8 @@ func (th *Thread) Shell(projectID string) t3.ThreadShell {
 		SettledAt:       p.Thread.SettledAt,
 		ItemCount:       len(p.TurnItems),
 		// Every item is visible; nothing is hidden or inherited.
-		VisibleItemCount: len(p.VisibleTurnItems),
+		VisibleItemCount:       len(p.VisibleTurnItems),
+		PendingBackgroundTasks: p.ProviderThreads[0].PendingBackgroundTasks,
 	}
 	if n := len(p.Runs); n > 0 {
 		latest := p.Runs[n-1]

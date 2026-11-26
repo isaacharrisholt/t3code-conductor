@@ -31,6 +31,9 @@ type UserMessage struct {
 	Text        string
 	At          string
 	Attachments []Attachment
+	// The prompt comes before the part of the transcript that was read, so only its id is
+	// known, from the agent output that answers it; At is when that output starts.
+	Unread bool
 }
 
 // Attachment is a file sent with a prompt. Conductor keeps the bytes; ID fetches them.
@@ -80,6 +83,7 @@ func Parse(messages []conductor.Message) []Turn {
 		if user := promptOf(m); user != nil {
 			p.turns = append(p.turns, &Turn{User: user})
 		} else {
+			p.answering(m)
 			p.applyAgentMessage(m)
 		}
 	}
@@ -88,6 +92,21 @@ func Parse(messages []conductor.Message) []Turn {
 		turns[i] = *t
 	}
 	return turns
+}
+
+// answering starts the turn of a prompt the transcript read does not hold, when it is only the
+// transcript's end: Conductor tags agent output with the prompt it answers.
+func (p *parser) answering(m conductor.Message) {
+	if len(p.turns) > 0 && p.turns[len(p.turns)-1].User != nil {
+		return
+	}
+	o, ok := decode(m.Content).(object)
+	if !ok {
+		return
+	}
+	if id := stringField(o, "userMessageId"); id != "" {
+		p.turns = append(p.turns, &Turn{User: &UserMessage{MessageID: id, At: m.ReceivedAt, Unread: true}})
+	}
 }
 
 func bySessionIndex(messages []conductor.Message) []conductor.Message {
@@ -392,6 +411,12 @@ func (p *parser) applyClaude(payload object, m conductor.Message) bool {
 		}
 		return true
 	}
+	// An agent can start a turn of its own, such as when background work it left running
+	// finishes. Conductor files that under the last prompt, so the prompt's turn runs again.
+	if kind == "system" && payload["subtype"] == "session_state_changed" && payload["state"] == "running" {
+		p.current().Ended = nil
+		return true
+	}
 	return kind == "system" || kind == "stream_event"
 }
 
@@ -546,4 +571,40 @@ func (p *parser) applyCodexItem(item object, phase string, m conductor.Message) 
 		entry.CompletedAt = at
 	}
 	p.upsert(entry)
+}
+
+// BackgroundTask is work an agent left running between turns, such as a command it put in the
+// background. Conductor shows a session with some as still working.
+type BackgroundTask struct {
+	ID string
+	// "command" for a shell command, "background_task" for anything else.
+	Kind        string
+	Description string
+}
+
+// Background is the work the agent has running in the background as of the transcript's last
+// word on it. Claude reports the whole list each time it changes.
+func Background(messages []conductor.Message) []BackgroundTask {
+	var tasks []BackgroundTask
+	for _, m := range bySessionIndex(messages) {
+		payload, ok := rawPayloadOf(m).(object)
+		if !ok || payload["type"] != "system" || payload["subtype"] != "background_tasks_changed" {
+			continue
+		}
+		listed, _ := payload["tasks"].([]any)
+		tasks = nil
+		for _, raw := range listed {
+			task, ok := raw.(object)
+			id := stringField(task, "task_id")
+			if !ok || id == "" {
+				continue
+			}
+			kind := "background_task"
+			if task["task_type"] == "local_bash" {
+				kind = "command"
+			}
+			tasks = append(tasks, BackgroundTask{ID: id, Kind: kind, Description: stringField(task, "description")})
+		}
+	}
+	return tasks
 }

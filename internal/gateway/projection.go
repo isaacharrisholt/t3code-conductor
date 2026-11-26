@@ -21,6 +21,11 @@ type Thread struct {
 	StatusError string
 	// Nil until the transcript is first read.
 	Messages []conductor.Message
+	// Messages hold only the transcript's end, read for the sidebar. Opening the thread reads
+	// the rest.
+	Partial bool
+	// The transcript as last parsed; see parsed.
+	parse *parsedTranscript
 	// Messages sent from T3 that Conductor's transcript does not show yet.
 	Pending []Pending
 	// When a T3 client last opened the thread.
@@ -189,7 +194,7 @@ type run struct {
 // runsOf reads the transcript and the messages still on their way into runs. Output before
 // the first prompt has no run.
 func (th *Thread) runsOf() (preamble []transcript.Entry, runs []run) {
-	turns := transcript.Parse(th.Messages)
+	turns := th.parsed().turns
 	seen := map[string]bool{}
 	for _, turn := range turns {
 		if turn.User == nil {
@@ -246,7 +251,7 @@ func (th *Thread) runStatus(r run, latest bool) string {
 		return "starting"
 	case th.Status == "error":
 		return "failed"
-	case time.Since(parseTime(r.user.At)) < turnStartWindow:
+	case !r.user.Unread && time.Since(parseTime(r.user.At)) < turnStartWindow:
 		// Conductor reports a session idle for a moment after a prompt arrives, before the
 		// turn starts. A recent prompt with no end is a turn still starting.
 		return "starting"
@@ -372,6 +377,7 @@ func (th *Thread) Projection(projectID string) t3.ThreadProjection {
 		ProviderSessionID: t3.Ptr(providerSessionID(id)), AppThreadID: t3.Ptr(id),
 		NativeThreadRef: &t3.NativeRef{Driver: "conductor", NativeID: id, Strength: "strong"},
 		Status:          ptStatus, HandoffIDs: []string{}, CreatedAt: thread.CreatedAt, UpdatedAt: thread.UpdatedAt,
+		PendingBackgroundTasks: th.pendingBackground(),
 	}
 	if len(runs) > 0 {
 		pt.FirstRunOrdinal = t3.Ptr(1)
@@ -385,4 +391,46 @@ func (th *Thread) Projection(projectID string) t3.ThreadProjection {
 		})
 	}
 	return p
+}
+
+// parsedTranscript is a thread's transcript read into turns, and the messages it was read from.
+type parsedTranscript struct {
+	count       int
+	first, last string
+	turns       []transcript.Turn
+	background  []transcript.BackgroundTask
+}
+
+// parsed reads the transcript once per change. Every publish rebuilds each thread's row, and
+// a long transcript takes a while to parse. Messages only grow, or are read whole in place of
+// their end, so their count and ends tell a change.
+func (th *Thread) parsed() *parsedTranscript {
+	n := len(th.Messages)
+	if p := th.parse; p != nil && p.count == n && (n == 0 || p.first == th.Messages[0].ID && p.last == th.Messages[n-1].ID) {
+		return p
+	}
+	p := &parsedTranscript{count: n, turns: transcript.Parse(th.Messages), background: transcript.Background(th.Messages)}
+	if n > 0 {
+		p.first, p.last = th.Messages[0].ID, th.Messages[n-1].ID
+	}
+	th.parse = p
+	return p
+}
+
+// pendingBackground is the work the agent left running, as T3 shows it. Conductor shows a
+// session with background work as still working, so every task counts as awaited, which T3
+// shows as the thread waiting. A settled thread's agent is stopped.
+func (th *Thread) pendingBackground() []t3.BackgroundTask {
+	if th.settledAt() != nil {
+		return nil
+	}
+	var out []t3.BackgroundTask
+	for _, task := range th.parsed().background {
+		t := t3.BackgroundTask{TaskID: task.ID, Kind: task.Kind, Awaited: t3.Ptr(true)}
+		if task.Description != "" {
+			t.Description = t3.Ptr(task.Description)
+		}
+		out = append(out, t)
+	}
+	return out
 }

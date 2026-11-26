@@ -180,3 +180,50 @@ func TestPromptAttachments(t *testing.T) {
 		t.Fatalf("attachments = %+v, want %+v", got, want)
 	}
 }
+
+func TestTurnsTheAgentStartsItself(t *testing.T) {
+	b := &builder{}
+	state := func(s string) conductor.Message {
+		return b.agent(map[string]any{"type": "system", "subtype": "session_state_changed", "state": s})
+	}
+	messages := []conductor.Message{
+		b.msg("userMessage", map[string]any{"id": "p1", "message": "Watch the lanes"}),
+		state("running"),
+		b.agent(map[string]any{"type": "result", "subtype": "success"}),
+		state("idle"),
+		b.agent(map[string]any{"type": "system", "subtype": "background_tasks_changed", "tasks": []any{
+			map[string]any{"task_id": "t1", "task_type": "local_bash", "description": "Heartbeat"},
+		}}),
+		// Woken by its background work, with no prompt.
+		state("running"),
+	}
+	turns := Parse(messages)
+	if len(turns) != 1 || turns[0].Ended != nil {
+		t.Fatalf("turns = %+v, want the prompt's turn running again", turns)
+	}
+	if got := Background(messages); len(got) != 1 || got[0] != (BackgroundTask{ID: "t1", Kind: "command", Description: "Heartbeat"}) {
+		t.Fatalf("background = %+v", got)
+	}
+	messages = append(messages,
+		b.agent(map[string]any{"type": "system", "subtype": "background_tasks_changed", "tasks": []any{}}),
+		b.agent(map[string]any{"type": "result", "subtype": "success"}),
+	)
+	if turns := Parse(messages); turns[0].Ended == nil {
+		t.Fatal("the woken turn never ended")
+	}
+	if got := Background(messages); len(got) != 0 {
+		t.Fatalf("background = %+v, want none", got)
+	}
+}
+
+func TestTheEndOfATranscriptNamesItsPrompt(t *testing.T) {
+	b := &builder{}
+	turns := Parse([]conductor.Message{
+		b.msg("agent", map[string]any{"userMessageId": "p9", "rawPayload": map[string]any{
+			"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "Still going"}}},
+		}}),
+	})
+	if len(turns) != 1 || turns[0].User == nil || turns[0].User.MessageID != "p9" || !turns[0].User.Unread {
+		t.Fatalf("turns = %+v", turns)
+	}
+}

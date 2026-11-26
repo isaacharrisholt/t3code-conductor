@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 
@@ -21,8 +22,9 @@ const (
 	archivedWindow = 2 * 24 * time.Hour
 	// How many workspaces' sessions a sweep reads at once.
 	sweepConcurrency = 6
-	// A workspace active this recently may have a working session, so its statuses are read.
-	liveWindow = 10 * time.Minute
+	// A workspace active this recently may have a session working, or waiting on work its agent
+	// left running, so its sessions' statuses and the ends of their transcripts are read.
+	recentWindow = 6 * time.Hour
 	// Every this many sweeps, week-old uploads nobody sent are dropped.
 	pruneEvery = 10
 )
@@ -371,7 +373,7 @@ func (h *Hub) removeWorkspaceThreadsLocked(workspaceID string) {
 // applySessionsLocked brings a workspace's threads in line with its session list.
 func (h *Hub) applySessionsLocked(w conductor.Workspace, sessions []conductor.Session) {
 	listed := map[string]bool{}
-	live := w.LastActivityAt != "" && h.now().Sub(parseTime(w.LastActivityAt)) < liveWindow
+	recent := w.LastActivityAt != "" && h.now().Sub(parseTime(w.LastActivityAt)) < recentWindow && w.State != "archived"
 	for _, s := range sessions {
 		if h.store.Skipped(s.ID) {
 			continue
@@ -384,7 +386,7 @@ func (h *Hub) applySessionsLocked(w conductor.Workspace, sessions []conductor.Se
 		}
 		th.Session = s
 		th.Workspace = w
-		if live || th.Messages != nil {
+		if (recent && s.ArchivedAt == "") || th.Messages != nil {
 			h.dirty[s.ID] = true
 		}
 	}
@@ -413,8 +415,9 @@ func (h *Hub) fastPoll(ctx context.Context) error {
 		if !h.visibleLocked(th) {
 			continue
 		}
-		// busy covers a turn Conductor has not started yet, while it still reports idle.
-		if h.dirty[id] || len(th.Pending) > 0 || th.busy() {
+		// busy covers a turn Conductor has not started yet, while it still reports idle. An agent
+		// waiting on background work may start a turn of its own at any moment.
+		if h.dirty[id] || len(th.Pending) > 0 || th.busy() || len(th.pendingBackground()) > 0 {
 			ids = append(ids, id)
 		}
 	}
@@ -440,10 +443,13 @@ func (h *Hub) pollThread(ctx context.Context, id string) error {
 	}
 	changed := th.Status != status.Status
 	// A busy thread is read even when Conductor still says idle: a quick turn can start and
-	// finish between two polls. A transcript no client has opened is not read, since it can
-	// run to thousands of messages, unless a message T3 sent waits to be found in it.
+	// finish between two polls. A transcript no client has opened is read whole only when a
+	// message T3 sent waits to be found in it, since it can run to thousands of messages;
+	// otherwise its end is enough for the sidebar.
 	loaded := th.Messages != nil
-	read := len(th.Pending) > 0 || (loaded && (changed || status.Status == "working" || h.open[id] != nil || th.busy()))
+	pending := len(th.Pending) > 0
+	// A dirty thread's workspace moved, which a whole turn can do between two polls.
+	read := !loaded || pending || h.dirty[id] || changed || status.Status == "working" || h.open[id] != nil || th.busy()
 	th.Status = status.Status
 	th.StatusError = firstNonEmpty(status.ErrorMessage, status.LastError)
 	delete(h.dirty, id)
@@ -451,8 +457,11 @@ func (h *Hub) pollThread(ctx context.Context, id string) error {
 	h.mu.Unlock()
 	if read {
 		readMessages := h.readNewMessages
-		if !loaded {
+		switch {
+		case !loaded && pending:
 			readMessages = h.readWholeTranscript
+		case !loaded:
+			readMessages = h.readLatestMessages
 		}
 		if err := readMessages(ctx, id); err != nil {
 			if !threadOnly(err) {
@@ -503,7 +512,7 @@ func (h *Hub) loadTranscript(ctx context.Context, id string) error {
 func (h *Hub) readWholeTranscript(ctx context.Context, id string) error {
 	h.mu.Lock()
 	th, ok := h.threads[id]
-	if !ok || th.Messages != nil {
+	if !ok || (th.Messages != nil && !th.Partial) {
 		h.mu.Unlock()
 		return nil
 	}
@@ -514,7 +523,7 @@ func (h *Hub) readWholeTranscript(ctx context.Context, id string) error {
 		go func() {
 			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), transcriptLoadTimeout)
 			defer cancel()
-			load.err = h.readNewMessages(readCtx, id)
+			load.err = h.readMessages(readCtx, id, true)
 			h.mu.Lock()
 			delete(h.loading, id)
 			h.mu.Unlock()
@@ -540,10 +549,36 @@ func (h *Hub) readWholeTranscript(ctx context.Context, id string) error {
 // readNewMessages appends the messages after the last one the gateway holds. Conductor's
 // transcripts only grow, so the gateway never re-reads what it has.
 func (h *Hub) readNewMessages(ctx context.Context, id string) error {
+	return h.readMessages(ctx, id, false)
+}
+
+// readLatestMessages reads the end of a transcript no client has opened, for the sidebar: the
+// latest turn and what the agent left running.
+func (h *Hub) readLatestMessages(ctx context.Context, id string) error {
+	messages, err := h.api.ListLatestMessages(ctx, id)
+	if err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	th, ok := h.threads[id]
+	if !ok || th.Messages != nil {
+		return nil
+	}
+	th.Messages = append([]conductor.Message{}, messages...)
+	th.Partial = true
+	h.noteRemoteFilesLocked(id, messages)
+	h.publishLocked()
+	return nil
+}
+
+// readMessages reads the messages after the last one held or, with whole, the transcript from
+// its start, which a thread holding only its transcript's end needs when a client opens it.
+func (h *Hub) readMessages(ctx context.Context, id string, whole bool) error {
 	h.mu.Lock()
 	th, ok := h.threads[id]
 	after := ""
-	if ok && len(th.Messages) > 0 {
+	if ok && !whole && len(th.Messages) > 0 {
 		after = th.Messages[len(th.Messages)-1].ID
 	}
 	h.mu.Unlock()
@@ -575,6 +610,11 @@ func (h *Hub) readNewMessages(ctx context.Context, id string) error {
 			held[m.ID] = true
 		}
 	}
+	if whole {
+		// The end held already comes before the rest read now; later reads go on from the last.
+		sort.SliceStable(th.Messages, func(a, b int) bool { return th.Messages[a].SessionIndex < th.Messages[b].SessionIndex })
+		th.Partial = false
+	}
 	th.settleArrivals()
 	h.publishLocked()
 	return nil
@@ -592,7 +632,7 @@ func (th *Thread) settleArrivals() {
 		claimed[conductorID] = true
 	}
 	var prompts []transcript.UserMessage
-	for _, turn := range transcript.Parse(th.Messages) {
+	for _, turn := range th.parsed().turns {
 		if turn.User != nil && !claimed[turn.User.MessageID] {
 			prompts = append(prompts, *turn.User)
 		}
