@@ -16,6 +16,8 @@ or patched.
 Conductor holds the data. The server keeps only paired clients, read state and a few session
 ids in a small JSON file.
 
+This is an unofficial project, not affiliated with T3 Code or Conductor.
+
 ## Install
 
 From a checkout, with [mise](https://mise.jdx.dev) providing Go:
@@ -26,9 +28,7 @@ mise exec -- go install .   # puts t3code-conductor in $(go env GOPATH)/bin
 ```
 
 Pull and run the same command to update. Installing by module path
-(`mise use -g go:github.com/isaacharrisholt/t3code-conductor@latest`) also works, but only while
-Go can fetch the private repository: it needs `GOPRIVATE=github.com/isaacharrisholt` and
-credentials for `https://github.com`.
+(`mise use -g go:github.com/isaacharrisholt/t3code-conductor@latest`) also works.
 
 ## Configure
 
@@ -179,4 +179,5 @@ CONDUCTOR_API_KEY=test-key CONDUCTOR_API_URL=http://127.0.0.1:3790 mise exec -- 
 
 ## Licence
 
-MIT. `contracts/` is derived from T3 Code's MIT-licensed contracts (Copyright (c) T3 Tools Inc.).
+Apache 2.0; see [`LICENSE`](LICENSE). Parts derived from T3 Code, which is MIT-licensed
+(Copyright (c) T3 Tools Inc.), are listed in [`NOTICE`](NOTICE) with T3 Code's licence.
