@@ -204,7 +204,10 @@ func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 		authInvalid(w, "invalid_credential")
 		return
 	}
-	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	// Opening a long thread sends its whole timeline, which can run to 19 MB. Compressed, that
+	// is a third of the size. Keeping the compression context between frames also shrinks the
+	// many small updates, which repeat each other's field names.
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionContextTakeover})
 	if err != nil {
 		return
 	}

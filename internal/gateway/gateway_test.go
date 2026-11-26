@@ -166,7 +166,8 @@ func (e *env) connect() *client {
 	}
 	check(e.t, "http:auth.webSocketTicket:success", body)
 	u := strings.Replace(e.http.URL, "http", "ws", 1) + "/ws?orchestrationProtocol=2&wsTicket=" + body["ticket"].(string)
-	ws, _, err := websocket.Dial(context.Background(), u, nil)
+	// Asks for compression, as browsers do.
+	ws, _, err := websocket.Dial(context.Background(), u, &websocket.DialOptions{CompressionMode: websocket.CompressionContextTakeover})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -1018,7 +1019,8 @@ func TestLongTranscriptsLoadWholeAndOnce(t *testing.T) {
 			reads++
 		}
 	}
-	if pages := (messages + 99) / 100; reads > pages+6 {
+	// Pages are read 20 at once, so up to 19 past the end may be read before it is found.
+	if pages := (messages + 99) / 100; reads > pages+19 {
 		t.Fatalf("%d page reads for %d pages: the transcript was read more than once", reads, pages)
 	}
 }
@@ -1152,5 +1154,56 @@ func TestThreadsWaitingOnBackgroundWork(t *testing.T) {
 	e.poll()
 	if row := shellRow(e, "sess-1"); row["status"] != "completed" || row["pendingBackgroundTasks"] != nil {
 		t.Fatalf("finished row = %s", mustJSON(row))
+	}
+}
+
+// A thread open in a client is polled on its own while its agent works, its new messages read
+// alongside its status. A turn that ends between the two still shows ended after one poll.
+func TestOpenThreadsArePolledOnTheirOwn(t *testing.T) {
+	var e *env
+	var armed atomic.Bool
+	finished := make(chan struct{})
+	e = newEnvWith(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if !armed.Load() || r.Method != http.MethodGet {
+			return false
+		}
+		switch r.URL.Path {
+		case "/v0/sessions/sess-1/messages":
+			// The messages read come from just before the turn ends.
+			armed.Store(false)
+			e.fake.ServeHTTP(w, r)
+			e.fake.Finish("sess-1")
+			close(finished)
+			return true
+		case "/v0/sessions/sess-1/status":
+			select {
+			case <-finished:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		return false
+	})
+	e.fake.AddSession("sess-2", "ws-1", "Other", "Something else")
+	e.poll()
+	c := e.connect()
+	thread := c.subscribe("orchestration.subscribeThread", map[string]any{"threadId": "sess-1"})
+	thread.next()
+	e.fake.Wake("sess-1")
+	e.fake.Wake("sess-2")
+	e.poll()
+	if row := shellRow(e, "sess-1"); row["status"] != "running" {
+		t.Fatalf("woken row = %s", mustJSON(row))
+	}
+
+	before := len(e.fake.Calls)
+	armed.Store(true)
+	if err := e.hub.fastPoll(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if row := shellRow(e, "sess-1"); row["status"] != "completed" {
+		t.Fatalf("row after one poll = %s", mustJSON(row))
+	}
+	if slices.Contains(e.fake.Calls[before:], "GET /v0/sessions/sess-2/status") {
+		t.Fatal("a thread no client has open was polled with the open ones")
 	}
 }

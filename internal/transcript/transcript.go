@@ -78,20 +78,67 @@ type object = map[string]any
 
 // Parse reads messages in session order into turns.
 func Parse(messages []conductor.Message) []Turn {
-	p := &parser{}
-	for _, m := range bySessionIndex(messages) {
+	r := &Reader{}
+	r.Read(messages)
+	return r.Turns()
+}
+
+// Reader reads a transcript into turns as it grows. Conductor's transcripts only grow, and a
+// long one takes about a second to read whole, so a Reader reads each message once.
+type Reader struct {
+	p          parser
+	background []BackgroundTask
+	// How many messages were read, and the session index of the last.
+	read int
+	last int
+}
+
+// Read reads messages that come after every message read so far, in any order among
+// themselves. When one comes before the end already read, it reads none and returns false;
+// the transcript then needs reading again with a new Reader.
+func (r *Reader) Read(messages []conductor.Message) bool {
+	ordered := bySessionIndex(messages)
+	if len(ordered) == 0 {
+		return true
+	}
+	if r.read > 0 && ordered[0].SessionIndex <= r.last {
+		return false
+	}
+	for _, m := range ordered {
 		if user := promptOf(m); user != nil {
-			p.turns = append(p.turns, &Turn{User: user})
-		} else {
-			p.answering(m)
-			p.applyAgentMessage(m)
+			r.p.turns = append(r.p.turns, &Turn{User: user})
+			continue
+		}
+		payload := rawPayloadOf(m)
+		if tasks, ok := backgroundTasksOf(payload); ok {
+			r.background = tasks
+		}
+		r.p.answering(m)
+		r.p.applyAgentMessage(m, payload)
+	}
+	r.read += len(ordered)
+	r.last = ordered[len(ordered)-1].SessionIndex
+	return true
+}
+
+// Turns is the transcript read so far, as turns. They are copies: later reads leave them be.
+func (r *Reader) Turns() []Turn {
+	turns := make([]Turn, len(r.p.turns))
+	for i, t := range r.p.turns {
+		turns[i] = *t
+		turns[i].Entries = append([]Entry(nil), t.Entries...)
+		if t.Ended != nil {
+			ended := *t.Ended
+			turns[i].Ended = &ended
 		}
 	}
-	turns := make([]Turn, len(p.turns))
-	for i, t := range p.turns {
-		turns[i] = *t
-	}
 	return turns
+}
+
+// Background is the work the agent has running in the background as of the transcript's last
+// word on it.
+func (r *Reader) Background() []BackgroundTask {
+	return append([]BackgroundTask(nil), r.background...)
 }
 
 // answering starts the turn of a prompt the transcript read does not hold, when it is only the
@@ -306,8 +353,7 @@ func rawPayloadOf(m conductor.Message) any {
 
 var nonProseType = regexp.MustCompile(`(?i)tool|reasoning|system`)
 
-func (p *parser) applyAgentMessage(m conductor.Message) {
-	payload := rawPayloadOf(m)
+func (p *parser) applyAgentMessage(m conductor.Message, payload any) {
 	if o, ok := payload.(object); ok {
 		if p.applyClaude(o, m) || p.applyCodex(o, m) {
 			return
@@ -582,29 +628,25 @@ type BackgroundTask struct {
 	Description string
 }
 
-// Background is the work the agent has running in the background as of the transcript's last
-// word on it. Claude reports the whole list each time it changes.
-func Background(messages []conductor.Message) []BackgroundTask {
-	var tasks []BackgroundTask
-	for _, m := range bySessionIndex(messages) {
-		payload, ok := rawPayloadOf(m).(object)
-		if !ok || payload["type"] != "system" || payload["subtype"] != "background_tasks_changed" {
+// backgroundTasksOf reads a Claude report of its background work; ok when the payload is one.
+// Claude reports the whole list each time it changes.
+func backgroundTasksOf(payload any) (tasks []BackgroundTask, ok bool) {
+	o, isObject := payload.(object)
+	if !isObject || o["type"] != "system" || o["subtype"] != "background_tasks_changed" {
+		return nil, false
+	}
+	listed, _ := o["tasks"].([]any)
+	for _, raw := range listed {
+		task, isTask := raw.(object)
+		id := stringField(task, "task_id")
+		if !isTask || id == "" {
 			continue
 		}
-		listed, _ := payload["tasks"].([]any)
-		tasks = nil
-		for _, raw := range listed {
-			task, ok := raw.(object)
-			id := stringField(task, "task_id")
-			if !ok || id == "" {
-				continue
-			}
-			kind := "background_task"
-			if task["task_type"] == "local_bash" {
-				kind = "command"
-			}
-			tasks = append(tasks, BackgroundTask{ID: id, Kind: kind, Description: stringField(task, "description")})
+		kind := "background_task"
+		if task["task_type"] == "local_bash" {
+			kind = "command"
 		}
+		tasks = append(tasks, BackgroundTask{ID: id, Kind: kind, Description: stringField(task, "description")})
 	}
-	return tasks
+	return tasks, true
 }

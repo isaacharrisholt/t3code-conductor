@@ -395,21 +395,31 @@ func (th *Thread) Projection(projectID string) t3.ThreadProjection {
 
 // parsedTranscript is a thread's transcript read into turns, and the messages it was read from.
 type parsedTranscript struct {
+	reader *transcript.Reader
+	// How many of the thread's messages were read, and the ids of the first and last.
 	count       int
 	first, last string
 	turns       []transcript.Turn
 	background  []transcript.BackgroundTask
 }
 
-// parsed reads the transcript once per change. Every publish rebuilds each thread's row, and
-// a long transcript takes a while to parse. Messages only grow, or are read whole in place of
-// their end, so their count and ends tell a change.
+// parsed reads each message of the transcript once. Every publish rebuilds each thread's row,
+// and a long transcript takes about a second to read whole. Messages only grow, so the new ones
+// are read on from where the last read stopped. When they were read whole in place of their end
+// instead, the ends held no longer match and the transcript is read again from its start.
 func (th *Thread) parsed() *parsedTranscript {
 	n := len(th.Messages)
-	if p := th.parse; p != nil && p.count == n && (n == 0 || p.first == th.Messages[0].ID && p.last == th.Messages[n-1].ID) {
+	p := th.parse
+	grown := p != nil && n >= p.count && (p.count == 0 || th.Messages[0].ID == p.first && th.Messages[p.count-1].ID == p.last)
+	if grown && n == p.count {
 		return p
 	}
-	p := &parsedTranscript{count: n, turns: transcript.Parse(th.Messages), background: transcript.Background(th.Messages)}
+	if !grown || !p.reader.Read(th.Messages[p.count:]) {
+		p = &parsedTranscript{reader: &transcript.Reader{}}
+		p.reader.Read(th.Messages)
+	}
+	p.count = n
+	p.turns, p.background = p.reader.Turns(), p.reader.Background()
 	if n > 0 {
 		p.first, p.last = th.Messages[0].ID, th.Messages[n-1].ID
 	}

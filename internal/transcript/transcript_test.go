@@ -3,6 +3,7 @@ package transcript
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/isaacharrisholt/t3code-conductor/internal/conductor"
@@ -201,7 +202,7 @@ func TestTurnsTheAgentStartsItself(t *testing.T) {
 	if len(turns) != 1 || turns[0].Ended != nil {
 		t.Fatalf("turns = %+v, want the prompt's turn running again", turns)
 	}
-	if got := Background(messages); len(got) != 1 || got[0] != (BackgroundTask{ID: "t1", Kind: "command", Description: "Heartbeat"}) {
+	if got := backgroundOf(messages); len(got) != 1 || got[0] != (BackgroundTask{ID: "t1", Kind: "command", Description: "Heartbeat"}) {
 		t.Fatalf("background = %+v", got)
 	}
 	messages = append(messages,
@@ -211,8 +212,62 @@ func TestTurnsTheAgentStartsItself(t *testing.T) {
 	if turns := Parse(messages); turns[0].Ended == nil {
 		t.Fatal("the woken turn never ended")
 	}
-	if got := Background(messages); len(got) != 0 {
+	if got := backgroundOf(messages); len(got) != 0 {
 		t.Fatalf("background = %+v, want none", got)
+	}
+}
+
+func backgroundOf(messages []conductor.Message) []BackgroundTask {
+	r := &Reader{}
+	r.Read(messages)
+	return r.Background()
+}
+
+// A transcript read as it grows reads as it does whole.
+func TestReadingATranscriptAsItGrows(t *testing.T) {
+	b := &builder{}
+	tool := func(id string) conductor.Message {
+		return b.agent(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{
+			map[string]any{"type": "tool_use", "id": id, "name": "Bash", "input": map[string]any{"command": "ls"}},
+		}}})
+	}
+	result := func(id string) conductor.Message {
+		return b.agent(map[string]any{"type": "user", "message": map[string]any{"content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": id, "content": "done"},
+		}}})
+	}
+	messages := []conductor.Message{
+		b.msg("userMessage", map[string]any{"id": "p1", "message": "First"}),
+		tool("a"),
+		b.agent(map[string]any{"type": "system", "subtype": "background_tasks_changed", "tasks": []any{
+			map[string]any{"task_id": "t1", "task_type": "local_bash", "description": "Heartbeat"},
+		}}),
+		b.agent(map[string]any{"type": "result", "subtype": "success"}),
+		b.msg("userMessage", map[string]any{"id": "p2", "message": "Second"}),
+		tool("b"),
+		// The first turn's tool reports back late.
+		result("a"),
+		result("b"),
+		b.agent(map[string]any{"type": "result", "subtype": "success"}),
+	}
+	r := &Reader{}
+	var early []Turn
+	for i, m := range messages {
+		if !r.Read([]conductor.Message{m}) {
+			t.Fatalf("message %d read as out of order", i)
+		}
+		if i == 1 {
+			early = r.Turns()
+		}
+	}
+	if !reflect.DeepEqual(r.Turns(), Parse(messages)) || !reflect.DeepEqual(r.Background(), backgroundOf(messages)) {
+		t.Fatalf("read as it grew: %+v\nread whole: %+v", r.Turns(), Parse(messages))
+	}
+	if early[0].Entries[0].Done {
+		t.Fatal("turns read earlier changed with later reads")
+	}
+	if r.Read(messages[:1]) {
+		t.Fatal("read a message from before the end already read")
 	}
 }
 

@@ -308,10 +308,12 @@ func (c *Client) GetSessionStatus(ctx context.Context, sessionID string) (Sessio
 
 // ListMessages returns every message after `after`, or the whole transcript when it is empty.
 // Conductor serves at most 100 messages a page, and an agent's session runs to thousands, each
-// tool call and status change being one. A whole transcript is read several pages at a time;
-// the cap only stops a runaway hasMore.
+// tool call and status change being one, while one request takes a fifth of a second or more.
+// So pages are read many at a time: Conductor took 20 at once without complaint, which read an
+// 11,000-message transcript in 1.5 seconds rather than 7 at 6 at once. The cap only stops a
+// runaway hasMore.
 const (
-	messagePagesAtOnce = 6
+	messagePagesAtOnce = 20
 	maxMessagePages    = 2000
 )
 
@@ -341,46 +343,94 @@ func (c *Client) ListMessages(ctx context.Context, sessionID, after string) ([]M
 }
 
 // listAllMessages reads a whole transcript by offset. The first page comes alone, since most
-// sessions fit in it; after that, pages come messagePagesAtOnce at a time, in order.
+// sessions fit in it. After that, messagePagesAtOnce readers each take the next page not yet
+// taken, until a page comes back short: that one is the transcript's last.
 func (c *Client) listAllMessages(ctx context.Context, sessionID string) ([]Message, error) {
-	path := "/v0/sessions/" + url.PathEscape(sessionID) + "/messages"
-	read := func(n int) (page[Message], error) {
-		var result page[Message]
-		q := url.Values{"limit": {strconv.Itoa(pageSize)}, "offset": {strconv.Itoa(n * pageSize)}}
-		err := c.do(ctx, http.MethodGet, path, q, nil, &result)
-		return result, err
-	}
-	first, err := read(0)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	first, err := c.readMessagePage(ctx, sessionID, 0, pageSize)
 	if err != nil {
 		return nil, err
 	}
-	all := first.Data
 	if !first.HasMore || len(first.Data) < pageSize {
-		return all, nil
+		return first.Data, nil
 	}
-	for next := 1; next < maxMessagePages; next += messagePagesAtOnce {
-		pages := make([]page[Message], messagePagesAtOnce)
-		errs := make([]error, messagePagesAtOnce)
-		var wg sync.WaitGroup
-		for i := range messagePagesAtOnce {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				pages[i], errs[i] = read(next + i)
-			}()
-		}
-		wg.Wait()
-		for i := range messagePagesAtOnce {
-			if errs[i] != nil {
-				return nil, errs[i]
+	var (
+		mu       sync.Mutex
+		pages    = map[int][]Message{}
+		next     = 1
+		last     = maxMessagePages - 1
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	for range messagePagesAtOnce {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				n := next
+				if n > last || firstErr != nil {
+					mu.Unlock()
+					return
+				}
+				next++
+				mu.Unlock()
+				result, err := c.readMessagePage(ctx, sessionID, n, pageSize)
+				mu.Lock()
+				switch {
+				case err != nil:
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+				default:
+					pages[n] = result.Data
+					if (!result.HasMore || len(result.Data) < pageSize) && n < last {
+						last = n
+					}
+				}
+				mu.Unlock()
 			}
-			all = append(all, pages[i].Data...)
-			if !pages[i].HasMore || len(pages[i].Data) < pageSize {
-				return all, nil
-			}
-		}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	all := first.Data
+	for n := 1; n <= last; n++ {
+		all = append(all, pages[n]...)
 	}
 	return all, nil
+}
+
+// readMessagePage reads the nth page of a transcript, of pageSize messages, or fewer with limit.
+func (c *Client) readMessagePage(ctx context.Context, sessionID string, n, limit int) (page[Message], error) {
+	var result page[Message]
+	q := url.Values{"limit": {strconv.Itoa(limit)}, "offset": {strconv.Itoa(n * pageSize)}}
+	err := c.do(ctx, http.MethodGet, "/v0/sessions/"+url.PathEscape(sessionID)+"/messages", q, nil, &result)
+	return result, err
+}
+
+// allAtOnce runs do for 0 to count-1 at the same time, and returns the first error.
+func allAtOnce(count int, do func(i int) error) error {
+	errs := make([]error, count)
+	var wg sync.WaitGroup
+	for i := range count {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = do(i)
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type CreateWorkspaceInput struct {
@@ -545,55 +595,84 @@ func (c *Client) GetAttachment(ctx context.Context, sessionID, attachmentID stri
 	return out, err
 }
 
+// How many one-message probes ListLatestMessages makes at once.
+const probesAtOnce = 16
+
 // ListLatestMessages reads the end of a transcript: its last page of messages and the one
 // before. Conductor lists messages oldest first and gives no count, so the last page is found
-// with one-message probes: doubling the page until one is past the end, then halving the gap.
+// with one-message probes, a round of them at once: first at doubling pages, then spread across
+// the gap between the last page found and the first page past the end, until they meet. An
+// 11,000-message transcript takes three rounds.
 func (c *Client) ListLatestMessages(ctx context.Context, sessionID string) ([]Message, error) {
-	path := "/v0/sessions/" + url.PathEscape(sessionID) + "/messages"
-	read := func(n, limit int) ([]Message, error) {
-		q := url.Values{"limit": {strconv.Itoa(limit)}, "offset": {strconv.Itoa(n * pageSize)}}
-		var result page[Message]
-		err := c.do(ctx, http.MethodGet, path, q, nil, &result)
-		return result.Data, err
+	// last holds messages; past does not. -1 is not yet known.
+	last, past := -1, -1
+	probe := func(pages []int) error {
+		found := make([]bool, len(pages))
+		err := allAtOnce(len(pages), func(i int) error {
+			result, err := c.readMessagePage(ctx, sessionID, pages[i], 1)
+			found[i] = len(result.Data) > 0
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		// Pages hold messages up to the transcript's end, so the pages found come first.
+		for i, n := range pages {
+			if found[i] {
+				last = max(last, n)
+			}
+		}
+		for i, n := range pages {
+			if !found[i] && n > last && (past < 0 || n < past) {
+				past = n
+			}
+		}
+		return nil
 	}
-	exists := func(page int) (bool, error) {
-		found, err := read(page, 1)
-		return len(found) > 0, err
+	doubling := func(from int) []int {
+		var pages []int
+		for n := from; len(pages) < probesAtOnce; n *= 2 {
+			pages = append(pages, n)
+		}
+		return pages
 	}
-	if ok, err := exists(0); err != nil || !ok {
+	if err := probe(append([]int{0}, doubling(1)[:probesAtOnce-1]...)); err != nil {
 		return nil, err
 	}
-	// last holds messages; past does not.
-	last, past := 0, 1
-	for {
-		ok, err := exists(past)
-		if err != nil {
+	if last < 0 {
+		return nil, nil
+	}
+	for past < 0 {
+		if err := probe(doubling(last * 2)); err != nil {
 			return nil, err
 		}
-		if !ok {
-			break
-		}
-		last, past = past, past*2
 	}
 	for past-last > 1 {
-		mid := (last + past) / 2
-		ok, err := exists(mid)
-		if err != nil {
-			return nil, err
+		step := (past - last + probesAtOnce - 1) / probesAtOnce
+		var pages []int
+		for n := last + step; n < past; n += step {
+			pages = append(pages, n)
 		}
-		if ok {
-			last = mid
-		} else {
-			past = mid
+		if err := probe(pages); err != nil {
+			return nil, err
 		}
 	}
+	ends := []int{last}
+	if last > 0 {
+		ends = []int{last - 1, last}
+	}
+	read := make([][]Message, len(ends))
+	err := allAtOnce(len(ends), func(i int) error {
+		result, err := c.readMessagePage(ctx, sessionID, ends[i], pageSize)
+		read[i] = result.Data
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
 	var out []Message
-	for n := max(last-1, 0); n <= last; n++ {
-		found, err := read(n, pageSize)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, found...)
+	for _, messages := range read {
+		out = append(out, messages...)
 	}
 	return out, nil
 }

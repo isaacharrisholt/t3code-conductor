@@ -120,7 +120,8 @@ the same repository over SSH.
 ## What works
 
 - Threads, history (prompts, answers, reasoning, commands, file edits, other tools) and live turns,
-  polled every few seconds, including turns an agent starts itself. A thread whose agent left
+  including turns an agent starts itself. Conductor has no push, so the server polls: every
+  second for a working thread a client has open, every few seconds for the rest. A thread whose agent left
   work running in the background shows as waiting, as Conductor shows it working. For threads
   no client has opened, only the end of the transcript is read, for the sidebar.
 - Sending, queueing while a turn runs (editable and cancellable until it sends), interrupting.

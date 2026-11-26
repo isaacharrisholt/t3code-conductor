@@ -17,6 +17,9 @@ import (
 const (
 	sweepInterval = 30 * time.Second
 	fastInterval  = 3 * time.Second
+	// A thread open in a client is polled this often while its agent works, so replies show
+	// soon after Conductor records them. Other threads wait for the next fastInterval.
+	openInterval = time.Second
 	// Archived workspaces are listed only this far back: long enough to reopen a thread settled
 	// recently, short of the thousands an automated agent leaves behind.
 	archivedWindow = 2 * 24 * time.Hour
@@ -68,18 +71,27 @@ func (h *Hub) sweepLoop(ctx context.Context) {
 	}
 }
 
+// fastLoop polls the threads open and working every openInterval, and every thread in use
+// every fastInterval or when poked.
 func (h *Hub) fastLoop(ctx context.Context) {
-	ticker := time.NewTicker(fastInterval)
+	ticker := time.NewTicker(openInterval)
 	defer ticker.Stop()
+	var polledAll time.Time
+	all := true
 	for {
+		if all {
+			polledAll = time.Now()
+		}
 		if h.waitForBackoff(ctx) {
-			h.recordOutcome("poll", h.fastPoll(ctx))
+			h.recordOutcome("poll", h.fastPoll(ctx, all))
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			all = time.Since(polledAll) >= fastInterval
 		case <-h.wake:
+			all = true
 		}
 	}
 }
@@ -406,13 +418,17 @@ func parseTime(s string) time.Time {
 // How many threads a fast poll reads at once, so a long transcript read holds up no other.
 const pollConcurrency = 4
 
-// fastPoll reads the threads in use. Status says whether a turn runs; new messages are read
-// while it does, and once more when it stops.
-func (h *Hub) fastPoll(ctx context.Context) error {
+// fastPoll reads the threads in use, or with all false only those open in a client and busy.
+// Status says whether a turn runs; new messages are read while it does, and once more when it
+// stops.
+func (h *Hub) fastPoll(ctx context.Context, all bool) error {
 	h.mu.Lock()
 	var ids []string
 	for id, th := range h.threads {
 		if !h.visibleLocked(th) {
+			continue
+		}
+		if !all && (h.open[id] == nil || !th.busy()) {
 			continue
 		}
 		// busy covers a turn Conductor has not started yet, while it still reports idle. An agent
@@ -427,7 +443,30 @@ func (h *Hub) fastPoll(ctx context.Context) error {
 
 // pollThread reads one thread's status, and its new messages when it may have some.
 func (h *Hub) pollThread(ctx context.Context, id string) error {
+	readFailed := func(err error) error {
+		if err == nil || !threadOnly(err) {
+			return err
+		}
+		h.log.Warn("could not read a transcript", "thread", id, "error", err)
+		return nil
+	}
+	// A loaded thread open in a client has its new messages read every poll, so they are read
+	// alongside its status rather than after it.
+	h.mu.Lock()
+	th, ok := h.threads[id]
+	alongside := ok && h.open[id] != nil && th.Messages != nil
+	h.mu.Unlock()
+	var readAlongside chan error
+	if alongside {
+		readAlongside = make(chan error, 1)
+		go func() { readAlongside <- h.readNewMessages(ctx, id) }()
+	}
 	status, err := h.api.GetSessionStatus(ctx, id)
+	if alongside {
+		if err := readFailed(<-readAlongside); err != nil {
+			return err
+		}
+	}
 	if err != nil {
 		if threadOnly(err) {
 			h.log.Warn("could not read a session's status", "thread", id, "error", err)
@@ -436,7 +475,7 @@ func (h *Hub) pollThread(ctx context.Context, id string) error {
 		return err
 	}
 	h.mu.Lock()
-	th, ok := h.threads[id]
+	th, ok = h.threads[id]
 	if !ok {
 		h.mu.Unlock()
 		return nil
@@ -450,6 +489,11 @@ func (h *Hub) pollThread(ctx context.Context, id string) error {
 	pending := len(th.Pending) > 0
 	// A dirty thread's workspace moved, which a whole turn can do between two polls.
 	read := !loaded || pending || h.dirty[id] || changed || status.Status == "working" || h.open[id] != nil || th.busy()
+	// Messages read alongside a status that changed may come from before the change: a turn's
+	// last messages land just before Conductor calls the session idle.
+	if alongside && !changed {
+		read = false
+	}
 	th.Status = status.Status
 	th.StatusError = firstNonEmpty(status.ErrorMessage, status.LastError)
 	delete(h.dirty, id)
@@ -463,11 +507,8 @@ func (h *Hub) pollThread(ctx context.Context, id string) error {
 		case !loaded:
 			readMessages = h.readLatestMessages
 		}
-		if err := readMessages(ctx, id); err != nil {
-			if !threadOnly(err) {
-				return err
-			}
-			h.log.Warn("could not read a transcript", "thread", id, "error", err)
+		if err := readFailed(readMessages(ctx, id)); err != nil {
+			return err
 		}
 	}
 	if status.Status != "working" {
@@ -671,7 +712,7 @@ func (h *Hub) PollOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return h.fastPoll(ctx)
+	return h.fastPoll(ctx, true)
 }
 
 // threadOnly says an error concerns one session, not Conductor as a whole, so polling the
