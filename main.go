@@ -46,8 +46,8 @@ func run() error {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	// Name the build by its commit. Go's module version would come from T3 Code's release tags,
-	// which this repository's history still carries.
+	// Name the build by its commit. The repository has no release tags, so Go's module version
+	// says nothing about which build this is.
 	if info, ok := debug.ReadBuildInfo(); ok && gateway.Version == "dev" {
 		for _, s := range info.Settings {
 			if s.Key == "vcs.revision" && len(s.Value) >= 10 {
