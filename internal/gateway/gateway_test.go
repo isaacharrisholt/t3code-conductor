@@ -1207,3 +1207,41 @@ func TestOpenThreadsArePolledOnTheirOwn(t *testing.T) {
 		t.Fatal("a thread no client has open was polled with the open ones")
 	}
 }
+
+// T3 keeps read state on the server only when the row says the server tracks it, so an
+// unvisited row carries lastVisitedAt as null rather than leaving it out.
+func TestVisitsAreKeptAndMarkUnreadSticks(t *testing.T) {
+	e := newEnv(t)
+	c := e.connect()
+	dispatch := func(command map[string]any) map[string]any {
+		t.Helper()
+		command["commandId"] = "cmd-" + command["type"].(string)
+		command["threadId"] = "sess-1"
+		return c.call("orchestration.dispatchCommand", command)
+	}
+
+	row := shellRow(e, "sess-1")
+	if visited, present := row["lastVisitedAt"]; !present || visited != nil {
+		t.Fatalf("unvisited row = %s", mustJSON(row))
+	}
+	if row["latestRunId"] == nil || row["activeRunId"] != nil {
+		t.Fatalf("sess-1 needs a finished turn: %s", mustJSON(row))
+	}
+	updatedAt := row["updatedAt"].(string)
+
+	dispatch(map[string]any{"type": "thread.visit", "visitedAt": updatedAt})
+	// A client whose copy of the thread lags sends an older visit.
+	dispatch(map[string]any{"type": "thread.visit", "visitedAt": "2020-01-01T00:00:00.000Z"})
+	if got := shellRow(e, "sess-1")["lastVisitedAt"]; got != updatedAt {
+		t.Fatalf("visited = %v, want %s", got, updatedAt)
+	}
+
+	if exit := dispatch(map[string]any{"type": "thread.mark-unread"}); exit["_tag"] != "Success" {
+		t.Fatalf("mark-unread = %s", mustJSON(exit))
+	}
+	ended, _ := time.Parse(time.RFC3339Nano, updatedAt)
+	want := ended.Add(-time.Millisecond).UTC().Format("2006-01-02T15:04:05.000Z")
+	if got := shellRow(e, "sess-1")["lastVisitedAt"]; got != want {
+		t.Fatalf("after mark-unread = %v, want %s", got, want)
+	}
+}

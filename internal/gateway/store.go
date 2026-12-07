@@ -195,15 +195,24 @@ func (s *Store) SetPinOrder(threadID, key string) error {
 	return s.saveLocked()
 }
 
-// SetVisit records a visit; an empty time marks the thread unread.
-func (s *Store) SetVisit(threadID, at string) error {
+// Visit moves a thread's read watermark forward. An older visit changes nothing: a client
+// whose copy of the thread lags behind sends one, and it must not unread what was seen.
+func (s *Store) Visit(threadID, at string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if at == "" {
-		delete(s.data.Visits, threadID)
-	} else {
-		s.data.Visits[threadID] = at
+	next := later(s.data.Visits[threadID], at)
+	if next == s.data.Visits[threadID] {
+		return nil
 	}
+	s.data.Visits[threadID] = next
+	return s.saveLocked()
+}
+
+// RewindVisit sets a thread's read watermark, earlier or not, for Mark unread.
+func (s *Store) RewindVisit(threadID, at string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.Visits[threadID] = at
 	return s.saveLocked()
 }
 

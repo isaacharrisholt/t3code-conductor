@@ -189,7 +189,9 @@ type AppThread struct {
 	ArchivedAt             *string        `json:"archivedAt"`
 	SettledOverride        *string        `json:"settledOverride,omitempty"`
 	SettledAt              *string        `json:"settledAt,omitempty"`
-	LastVisitedAt          *string        `json:"lastVisitedAt,omitempty"`
+	// Always sent, null before the first visit: clients read a missing field as a server that
+	// does not track visits, keep their own, and never send the gateway one.
+	LastVisitedAt *string `json:"lastVisitedAt"`
 	PinnedAt               *string        `json:"pinnedAt,omitempty"`
 	PinOrderKey            *string        `json:"pinOrderKey,omitempty"`
 	DeletedAt              *string        `json:"deletedAt"`

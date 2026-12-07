@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/isaacharrisholt/t3code-conductor/internal/conductor"
 	"github.com/isaacharrisholt/t3code-conductor/internal/rpc"
@@ -113,11 +114,13 @@ func (h *Hub) Dispatch(ctx context.Context, payload json.RawMessage) (_ any, err
 			}
 		}
 	case "thread.visit":
-		err = h.store.SetVisit(c.ThreadID, c.VisitedAt)
+		if _, perr := time.Parse(time.RFC3339Nano, c.VisitedAt); perr != nil {
+			return nil, dispatchError(c, fmt.Sprintf("The visit time %q is not a valid timestamp.", c.VisitedAt))
+		}
+		err = h.store.Visit(c.ThreadID, c.VisitedAt)
 		h.update(c.ThreadID, func(*Thread) {})
 	case "thread.mark-unread":
-		err = h.store.SetVisit(c.ThreadID, "")
-		h.update(c.ThreadID, func(*Thread) {})
+		err = h.markUnread(c)
 	case "thread.delete":
 		return nil, dispatchError(c, "Conductor sessions cannot be deleted. Settle the thread to archive its session instead.")
 	case "thread.model-selection.set", "provider.switch":
@@ -135,6 +138,32 @@ func (h *Hub) Dispatch(ctx context.Context, payload json.RawMessage) (_ any, err
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return map[string]int{"sequence": h.seq}, nil
+}
+
+// markUnread sets the read watermark to just before the latest turn ended, as T3's own server
+// does. T3 shows a thread unread when its latest turn ended after the last visit, so clearing
+// the watermark instead would read as never visited, which T3 never shows unread. The row
+// leaves out when the turn ended, so T3 takes it to be the row's updatedAt.
+func (h *Hub) markUnread(c command) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	th, ok := h.threads[c.ThreadID]
+	if !ok {
+		return dispatchError(c, "This Conductor session is not available.")
+	}
+	row := th.Shell(th.Workspace.ProjectID)
+	if row.LatestRunID == nil || row.ActiveRunID != nil {
+		return dispatchError(c, "This thread has no finished turn to mark unread.")
+	}
+	ended, err := time.Parse(time.RFC3339Nano, row.UpdatedAt)
+	if err != nil {
+		return err
+	}
+	if err := h.store.RewindVisit(c.ThreadID, ended.Add(-time.Millisecond).UTC().Format("2006-01-02T15:04:05.000Z")); err != nil {
+		return err
+	}
+	h.publishLocked()
+	return nil
 }
 
 func (h *Hub) update(threadID string, change func(*Thread)) {
