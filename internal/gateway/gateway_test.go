@@ -1245,3 +1245,30 @@ func TestVisitsAreKeptAndMarkUnreadSticks(t *testing.T) {
 		t.Fatalf("after mark-unread = %v, want %s", got, want)
 	}
 }
+
+// Conductor's workspace activity moves whenever any of its sessions works. T3 reads an idle
+// thread's updatedAt as when its latest turn ended, so a thread takes it from its own
+// transcript, or a sibling's turn would show it unread again.
+func TestASiblingsTurnLeavesAThreadRead(t *testing.T) {
+	e := newEnv(t)
+	e.fake.AddSession("sess-2", "ws-1", "Tidy the CSS", "Tidy the CSS")
+	e.poll()
+	c := e.connect()
+	updatedAt := shellRow(e, "sess-1")["updatedAt"].(string)
+	if exit := c.call("orchestration.dispatchCommand", map[string]any{
+		"type": "thread.visit", "commandId": "visit", "threadId": "sess-1", "visitedAt": updatedAt,
+	}); exit["_tag"] != "Success" {
+		t.Fatalf("visit = %s", mustJSON(exit))
+	}
+
+	e.fake.Now = func() time.Time { return time.Now().Add(time.Minute) }
+	e.fake.Wake("sess-2")
+	e.fake.Finish("sess-2")
+	e.poll()
+	if row := shellRow(e, "sess-1"); row["updatedAt"] != updatedAt || row["lastVisitedAt"] != updatedAt {
+		t.Fatalf("sess-1 after its sibling's turn = %s, want updatedAt and lastVisitedAt %s", mustJSON(row), updatedAt)
+	}
+	if got := shellRow(e, "sess-2")["updatedAt"]; got == updatedAt {
+		t.Fatalf("sess-2's own turn did not move its updatedAt from %s", got)
+	}
+}

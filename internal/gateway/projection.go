@@ -93,10 +93,15 @@ func (th *Thread) createdAt() string {
 	return firstNonEmpty(th.Workspace.CreatedAt, epoch)
 }
 
+// updatedAt is when the thread last changed. It comes from the session's own transcript, not
+// its workspace's activity, which moves whenever any session in the workspace works: T3 reads
+// an idle thread's updatedAt as when its latest turn ended, so a sibling's turn would show this
+// thread unread again. Until its transcript is read the thread has no turns to be unread, and
+// the workspace's activity orders it in the sidebar.
 func (th *Thread) updatedAt() string {
-	latest := th.createdAt()
-	for _, candidate := range []string{th.Workspace.LastActivityAt, th.Session.ArchivedAt} {
-		latest = later(latest, candidate)
+	latest := later(th.createdAt(), th.Session.ArchivedAt)
+	if th.Messages == nil {
+		latest = later(latest, th.Workspace.LastActivityAt)
 	}
 	for _, m := range th.Messages {
 		latest = later(latest, m.ReceivedAt)
