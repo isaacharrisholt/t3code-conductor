@@ -249,6 +249,10 @@ func (th *Thread) runStatus(r run, latest bool) string {
 	case !latest:
 		// A later prompt started, so this turn is over even without an end marker.
 		return "completed"
+	case hasOpenQuestion(r.entries):
+		// The agent asked a question and waits for the answer. Conductor's status API has no
+		// word for this, so the transcript says it.
+		return "waiting"
 	case th.Status == "working":
 		return "running"
 	case r.pending:

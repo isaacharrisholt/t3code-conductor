@@ -7,6 +7,7 @@ package transcript
 
 import (
 	"encoding/json"
+	"mime"
 	"path"
 	"regexp"
 	"sort"
@@ -59,6 +60,16 @@ type Entry struct {
 	Failed      bool
 	Done        bool
 	CompletedAt string
+	// Images the tool returned, such as a screenshot Claude read.
+	Images []Image
+	// AskUserQuestion only: the answers given, by question text.
+	Answers map[string]string
+}
+
+// Image is an image a tool returned, as base64.
+type Image struct {
+	MimeType string
+	Data     string
 }
 
 type Ended struct {
@@ -196,7 +207,7 @@ func (p *parser) findTool(id string) *Entry {
 	return nil
 }
 
-func (p *parser) completeTool(id, output string, failed bool, at string) {
+func (p *parser) completeTool(id, output string, images []Image, answers map[string]string, failed bool, at string) {
 	e := p.findTool(id)
 	if e == nil {
 		return
@@ -204,6 +215,8 @@ func (p *parser) completeTool(id, output string, failed bool, at string) {
 	if output != "" {
 		e.Output = output
 	}
+	e.Images = images
+	e.Answers = answers
 	e.Failed = failed
 	e.Done = true
 	e.CompletedAt = at
@@ -311,8 +324,9 @@ func promptOf(m conductor.Message) *UserMessage {
 	return &UserMessage{MessageID: id, Text: text, At: m.ReceivedAt, Attachments: attachments}
 }
 
-// attachmentsOf reads a prompt's files. Conductor names a file's id assetId; the other fields
-// are read under the names its API uses elsewhere too, since its message content is untyped.
+// attachmentsOf reads a prompt's files. Conductor gives only each file's id and where it put
+// the file in the workspace, `.context/attachments/assets/<id>/<file name>`, so the type comes
+// from the name and the size is unknown.
 func attachmentsOf(v any) []Attachment {
 	list, _ := v.([]any)
 	var out []Attachment
@@ -321,22 +335,51 @@ func attachmentsOf(v any) []Attachment {
 		if !ok {
 			continue
 		}
-		id := stringField(o, "assetId", "id", "attachmentId")
+		id := stringField(o, "assetId")
 		if id == "" {
 			continue
 		}
-		name := stringField(o, "filename", "fileName", "name")
-		if name == "" {
-			name = path.Base(stringField(o, "path"))
+		name := path.Base(stringField(o, "relativePath"))
+		if name == "." || name == "/" {
+			name = ""
 		}
-		size := int64(0)
-		for _, k := range []string{"byteSize", "sizeBytes", "size"} {
-			if n, ok := o[k].(float64); ok && n > 0 {
-				size = int64(n)
-				break
-			}
+		// Without parameters such as charset.
+		mimeType, _, _ := strings.Cut(mime.TypeByExtension(path.Ext(name)), ";")
+		out = append(out, Attachment{ID: id, Name: name, MimeType: mimeType})
+	}
+	return out
+}
+
+// imagesOf reads the base64 images in a Claude tool result's content.
+func imagesOf(content any) []Image {
+	blocks, _ := content.([]any)
+	var out []Image
+	for _, raw := range blocks {
+		block, _ := raw.(object)
+		source, _ := block["source"].(object)
+		if block["type"] != "image" || source["type"] != "base64" {
+			continue
 		}
-		out = append(out, Attachment{ID: id, Name: name, MimeType: stringField(o, "contentType", "mimeType", "mediaType"), Size: size})
+		mimeType, data := stringField(source, "media_type"), stringField(source, "data")
+		if strings.HasPrefix(mimeType, "image/") && data != "" {
+			out = append(out, Image{MimeType: mimeType, Data: data})
+		}
+	}
+	return out
+}
+
+// answersOf reads the answers to AskUserQuestion from the tool result Claude records with it.
+func answersOf(payload object) map[string]string {
+	result, _ := payload["tool_use_result"].(object)
+	given, _ := result["answers"].(object)
+	if len(given) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	for question, answer := range given {
+		if s, ok := answer.(string); ok {
+			out[question] = s
+		}
 	}
 	return out
 }
@@ -426,7 +469,7 @@ func (p *parser) applyClaude(payload object, m conductor.Message) bool {
 				continue
 			}
 			isError, _ := block["is_error"].(bool)
-			p.completeTool(toolID, textOf(block["content"]), isError, at)
+			p.completeTool(toolID, textOf(block["content"]), imagesOf(block["content"]), answersOf(payload), isError, at)
 		}
 		return true
 	case kind == "result":

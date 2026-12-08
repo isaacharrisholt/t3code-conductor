@@ -946,7 +946,8 @@ func TestAttachmentsTravelWithTheirMessage(t *testing.T) {
 			sent = msg
 		}
 	}
-	if sent == nil || sent["text"] != "" || sent["attachments"].([]any)[0].(map[string]any)["id"] != id {
+	// Conductor's transcript names only the file's id and path; it still shows as an image.
+	if sent == nil || sent["text"] != "" || mustJSON(sent["attachments"]) != mustJSON([]any{map[string]any{"type": "image", "id": id, "name": "shot.png", "mimeType": "image/png", "sizeBytes": 0}}) {
 		t.Fatalf("sent message = %s", mustJSON(sent))
 	}
 	if got := download(id); !bytes.Equal(got, image) {
@@ -980,6 +981,161 @@ func TestAttachmentsTravelWithTheirMessage(t *testing.T) {
 	if missing["_tag"] != "Failure" || !strings.Contains(mustJSON(missing), "AssetAttachmentNotFoundError") {
 		t.Fatalf("unknown attachment = %s", mustJSON(missing))
 	}
+}
+
+// An image the agent reads shows in its tool row, and in a reply that links it by path. The row
+// carries no bytes: T3 asks for each image by its place, or by the path linked, and the gateway
+// serves it from the transcript.
+func TestToolOutputImagesShow(t *testing.T) {
+	e := newEnv(t)
+	c := e.connect()
+	e.fake.Wake("sess-1")
+	png := []byte("\x89PNG\r\n\x1a\nscreenshot")
+	e.fake.ReadImage("sess-1", "/home/sandbox/app/.context/shots/hero.png", "image/png", png)
+	e.fake.Say("sess-1", "Here it is: ![Hero](/home/sandbox/app/.context/shots/hero.png)")
+	e.poll()
+	projection := c.call("orchestration.getThreadProjection", map[string]any{"threadId": "sess-1"})["value"].(map[string]any)
+	var read map[string]any
+	for _, raw := range projection["turnItems"].([]any) {
+		if item := raw.(map[string]any); item["toolName"] == "Read" {
+			read = item
+		}
+	}
+	if read == nil || mustJSON(read["output"]) != `[{"mimeType":"image/png","type":"image"}]` {
+		t.Fatalf("read item = %s", mustJSON(read))
+	}
+
+	fetch := func(resource map[string]any) []byte {
+		t.Helper()
+		exit := c.call("assets.createUrl", map[string]any{"resource": resource})
+		if exit["_tag"] != "Success" {
+			t.Fatalf("createUrl %v = %s", resource, mustJSON(exit))
+		}
+		check(t, "rpc:assets.createUrl:success", exit["value"])
+		res, err := http.Get(e.http.URL + exit["value"].(map[string]any)["relativeUrl"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "image/png" {
+			t.Fatalf("image = %d %s %q", res.StatusCode, res.Header.Get("Content-Type"), body)
+		}
+		return body
+	}
+	for _, resource := range []map[string]any{
+		{"_tag": "tool-output-image", "threadId": "sess-1", "itemId": read["id"], "index": 0},
+		{"_tag": "media-file", "threadId": "sess-1", "path": "/home/sandbox/app/.context/shots/hero.png"},
+		// A path the reply wrote relative to the workspace.
+		{"_tag": "media-file", "threadId": "sess-1", "path": ".context/shots/hero.png", "hostOnly": true},
+	} {
+		if got := fetch(resource); !bytes.Equal(got, png) {
+			t.Fatalf("image %v = %q", resource, got)
+		}
+	}
+
+	for _, resource := range []map[string]any{
+		{"_tag": "tool-output-image", "threadId": "sess-1", "itemId": read["id"], "index": 1},
+		{"_tag": "tool-output-image", "threadId": "sess-archie", "itemId": read["id"], "index": 0},
+		// Only images the agent read can be served; Conductor cannot read the workspace.
+		{"_tag": "media-file", "threadId": "sess-1", "path": "/home/sandbox/app/README.md"},
+		{"_tag": "media-file", "threadId": "sess-1", "path": "shots/hero.png.bak"},
+	} {
+		if missing := c.call("assets.createUrl", map[string]any{"resource": resource}); missing["_tag"] != "Failure" || !strings.Contains(mustJSON(missing), "AssetWorkspaceAssetNotFoundError") {
+			t.Fatalf("missing image %v = %s", resource, mustJSON(missing))
+		}
+	}
+}
+
+// A client may ask for an image before the thread's whole transcript is read: after a restart,
+// the gateway holds only the end of threads no client has opened.
+func TestImagesInTranscriptsNotYetReadWhole(t *testing.T) {
+	// An interceptor that passes everything on stops the env polling, so the transcript is in
+	// place before the gateway's first read.
+	e := newEnvWith(t, func(http.ResponseWriter, *http.Request) bool { return false })
+	e.fake.Wake("sess-1")
+	png := []byte("\x89PNG\r\n\x1a\nolder screenshot")
+	e.fake.ReadImage("sess-1", "/home/sandbox/app/shot.png", "image/png", png)
+	// The gateway holds the last two pages, up to 200 messages.
+	for i := range 250 {
+		e.fake.Say("sess-1", fmt.Sprintf("Still looking (%d).", i))
+	}
+	e.poll()
+	c := e.connect()
+	e.hub.mu.Lock()
+	th := e.hub.threads["sess-1"]
+	_, held := th.linkedImage("/home/sandbox/app/shot.png")
+	partial := th.Partial
+	e.hub.mu.Unlock()
+	if !partial || held {
+		t.Fatalf("partial = %v, image held = %v; the test needs the image outside the end read", partial, held)
+	}
+
+	exit := c.call("assets.createUrl", map[string]any{"resource": map[string]any{"_tag": "media-file", "threadId": "sess-1", "path": "/home/sandbox/app/shot.png"}})
+	if exit["_tag"] != "Success" {
+		t.Fatalf("createUrl = %s", mustJSON(exit))
+	}
+	res, err := http.Get(e.http.URL + exit["value"].(map[string]any)["relativeUrl"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if !bytes.Equal(body, png) {
+		t.Fatalf("image = %d %q", res.StatusCode, body)
+	}
+}
+
+// A question the agent asks shows in the thread's timeline, and the thread waits on it. Conductor's
+// API cannot answer it, so T3 is given nothing to answer; once answered in Conductor, the
+// question shows the answer.
+func TestQuestionsWaitForAnAnswerInConductor(t *testing.T) {
+	e := newEnv(t)
+	c := e.connect()
+	thread := c.subscribe("orchestration.subscribeThread", map[string]any{"threadId": "sess-1"})
+	thread.next()
+	e.fake.Wake("sess-1")
+	e.fake.Ask("sess-1", "Fix", "How should I fix it?", "Small fix", "Rewrite")
+	e.poll()
+
+	question := thread.until(func(v map[string]any) bool {
+		kind, payload := eventOf(v)
+		return kind == "turn-item.updated" && payload["type"] == "user_input_request"
+	})
+	_, item := eventOf(question)
+	if item["status"] != "waiting" {
+		t.Fatalf("question = %s", mustJSON(item))
+	}
+	asked := item["questions"].([]any)[0].(map[string]any)
+	if asked["question"] != "How should I fix it?" || asked["header"] != "Fix" || len(asked["options"].([]any)) != 2 {
+		t.Fatalf("asked = %s", mustJSON(asked))
+	}
+	projection := c.call("orchestration.getThreadProjection", map[string]any{"threadId": "sess-1"})["value"].(map[string]any)
+	if requests := projection["runtimeRequests"].([]any); len(requests) != 0 {
+		t.Fatalf("requests = %s", mustJSON(requests))
+	}
+	row := shellRow(e, "sess-1")
+	if row["status"] != "waiting" || row["pendingRuntimeRequest"].(map[string]any)["id"] != item["requestId"] {
+		t.Fatalf("waiting row = %s", mustJSON(row))
+	}
+
+	e.fake.Answer("sess-1", "Small fix")
+	e.poll()
+	answered := thread.until(func(v map[string]any) bool {
+		kind, payload := eventOf(v)
+		return kind == "turn-item.updated" && payload["type"] == "user_input_request" && payload["status"] == "completed"
+	})
+	if _, item := eventOf(answered); mustJSON(item["questionAnswer"].(map[string]any)["answers"]) != `{"q1":"Small fix"}` {
+		t.Fatalf("answered = %s", mustJSON(item))
+	}
+	if row := shellRow(e, "sess-1"); row["status"] != "running" || row["pendingRuntimeRequest"] != nil {
+		t.Fatalf("answered row = %s", mustJSON(row))
+	}
+}
+
+func lastItem(projection map[string]any) map[string]any {
+	items := projection["turnItems"].([]any)
+	return items[len(items)-1].(map[string]any)
 }
 
 // Agent sessions run to thousands of messages, which Conductor serves 100 at a time. The whole

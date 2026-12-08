@@ -167,6 +167,11 @@ type urlClaim struct {
 	// The most an upload may hold.
 	Size   int64 `json:"s,omitempty"`
 	Inline bool  `json:"d,omitempty"`
+	// An image a tool returned, in place of a file: the thread, the tool's item and the
+	// image's place among the tool's images.
+	Thread string `json:"t,omitempty"`
+	Item   string `json:"m,omitempty"`
+	Index  int    `json:"x,omitempty"`
 }
 
 var urlEncoding = base64.RawURLEncoding
@@ -321,9 +326,9 @@ type remoteFile struct {
 	ID string
 }
 
-// CreateAssetURL answers assets.createUrl for attachments, the only resources the gateway can
-// serve: Conductor's workspaces have no files it can reach.
-func (h *Hub) CreateAssetURL(_ context.Context, payload json.RawMessage) (any, error) {
+// CreateAssetURL answers assets.createUrl for attachments and images tools returned, the only
+// resources the gateway can serve: Conductor's workspaces have no files it can reach.
+func (h *Hub) CreateAssetURL(ctx context.Context, payload json.RawMessage) (any, error) {
 	var in struct {
 		Resource json.RawMessage `json:"resource"`
 	}
@@ -333,8 +338,44 @@ func (h *Hub) CreateAssetURL(_ context.Context, payload json.RawMessage) (any, e
 		AttachmentID string `json:"attachmentId"`
 		FileName     string `json:"fileName"`
 		Disposition  string `json:"disposition"`
+		ThreadID     string `json:"threadId"`
+		ItemID       string `json:"itemId"`
+		Index        int    `json:"index"`
 	}
 	_ = json.Unmarshal(in.Resource, &resource)
+	linkedFile := resource.Tag == "media-file" || resource.Tag == "workspace-file"
+	// Images agents read live in the thread's transcript, which may hold only its end: right
+	// after a restart, clients ask for images in threads the gateway has not read whole.
+	if linkedFile || resource.Tag == "tool-output-image" {
+		if err := h.loadTranscript(ctx, resource.ThreadID); err != nil {
+			return nil, rpc.Fail(map[string]any{"_tag": "AssetWorkspaceAssetNotFoundError", "resource": in.Resource})
+		}
+	}
+	// A file an agent's reply links to is served only when it is an image the agent read; see
+	// Thread.linkedImage.
+	if linkedFile {
+		var linked struct {
+			Path string `json:"path"`
+		}
+		_ = json.Unmarshal(in.Resource, &linked)
+		itemID, ok := h.linkedImage(resource.ThreadID, linked.Path)
+		if !ok {
+			h.log.Info("a client asked for a file the agent did not read as an image", "thread", resource.ThreadID, "path", linked.Path)
+			return nil, rpc.Fail(map[string]any{"_tag": "AssetWorkspaceAssetNotFoundError", "resource": in.Resource})
+		}
+		resource.Tag, resource.ItemID, resource.Index = "tool-output-image", itemID, 0
+	}
+	if resource.Tag == "tool-output-image" {
+		image, ok := h.toolImage(resource.ThreadID, resource.ItemID, resource.Index)
+		if !ok {
+			return nil, rpc.Fail(map[string]any{"_tag": "AssetWorkspaceAssetNotFoundError", "resource": in.Resource})
+		}
+		expires := h.now().Add(assetURLTTL).UnixMilli()
+		token := h.signURL(urlClaim{Use: "asset", Thread: resource.ThreadID, Item: resource.ItemID, Index: resource.Index, Expires: expires, Inline: true})
+		// Named as T3 names these.
+		name := fmt.Sprintf("image-%d.%s", resource.Index+1, strings.TrimPrefix(image.MimeType, "image/"))
+		return map[string]any{"relativeUrl": "/api/assets/" + token + "/" + url.PathEscape(name), "expiresAt": expires}, nil
+	}
 	if resource.Tag != "attachment" {
 		return nil, rpc.Fail(map[string]any{"_tag": "AssetWorkspaceContextNotFoundError", "resource": in.Resource})
 	}
@@ -370,6 +411,17 @@ func (h *Hub) ServeAsset(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 
+	if claim.Item != "" {
+		image, ok := h.toolImage(claim.Thread, claim.Item, claim.Index)
+		data, err := base64.StdEncoding.DecodeString(image.Data)
+		if !ok || err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", image.MimeType)
+		_, _ = w.Write(data)
+		return
+	}
 	if meta, held := h.readUpload(claim.ID); held {
 		path, _ := h.uploadPath(claim.ID)
 		w.Header().Set("Content-Type", firstNonEmpty(meta.MimeType, "application/octet-stream"))
@@ -413,6 +465,27 @@ func (h *Hub) ServeAsset(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", fmt.Sprint(res.ContentLength))
 	}
 	_, _ = io.Copy(w, res.Body)
+}
+
+// toolImage finds an image a tool returned in a thread's transcript.
+func (h *Hub) toolImage(threadID, itemID string, index int) (transcript.Image, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	th, ok := h.visibleThreadLocked(threadID)
+	if !ok {
+		return transcript.Image{}, false
+	}
+	return th.toolImage(itemID, index)
+}
+
+func (h *Hub) linkedImage(threadID, linked string) (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	th, ok := h.visibleThreadLocked(threadID)
+	if !ok || linked == "" {
+		return "", false
+	}
+	return th.linkedImage(linked)
 }
 
 // noteRemoteFiles records where the files of newly read prompts live.

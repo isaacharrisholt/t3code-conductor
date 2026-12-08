@@ -69,6 +69,36 @@ func TestClaudeTurn(t *testing.T) {
 	}
 }
 
+// A screenshot Claude reads comes back as an image in the tool result, and an answered question
+// carries its answers beside the result's text.
+func TestToolResultImagesAndAnswers(t *testing.T) {
+	b := &builder{}
+	question := "Which fix?"
+	turns := Parse([]conductor.Message{
+		b.msg("userMessage", map[string]any{"id": "p1", "message": "Check the page"}),
+		b.agent(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{
+			map[string]any{"type": "tool_use", "id": "read-1", "name": "Read", "input": map[string]any{"file_path": "/tmp/shot.png"}},
+			map[string]any{"type": "tool_use", "id": "ask-1", "name": "AskUserQuestion", "input": map[string]any{"questions": []any{}}},
+		}}}),
+		b.agent(map[string]any{"type": "user", "message": map[string]any{"content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "read-1", "content": []any{
+				map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+				map[string]any{"type": "image", "source": map[string]any{"type": "url", "url": "https://example.com/x.png"}},
+			}},
+		}}}),
+		b.agent(map[string]any{"type": "user", "message": map[string]any{"content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "ask-1", "content": `The user answered: "Which fix?"="The small one".`},
+		}}, "tool_use_result": map[string]any{"questions": []any{}, "answers": map[string]any{question: "The small one"}}}),
+	})
+	read, ask := turns[0].Entries[0], turns[0].Entries[1]
+	if want := []Image{{MimeType: "image/png", Data: "iVBORw0KGgo="}}; !reflect.DeepEqual(read.Images, want) || read.Output != "" {
+		t.Fatalf("read = %+v", read)
+	}
+	if !ask.Done || ask.Answers[question] != "The small one" || ask.Images != nil {
+		t.Fatalf("ask = %+v", ask)
+	}
+}
+
 func TestJSONEncodedPayloadsAndFailedClaudeTurn(t *testing.T) {
 	b := &builder{}
 	turns := Parse([]conductor.Message{
@@ -170,13 +200,14 @@ func TestPromptAttachments(t *testing.T) {
 	b := &builder{}
 	turns := Parse([]conductor.Message{
 		b.msg("userMessage", map[string]any{"id": "p1", "message": "What is this?", "attachments": []any{
-			map[string]any{"assetId": "a1", "filename": "shot.png", "contentType": "image/png", "byteSize": 2048},
-			map[string]any{"assetId": "a2", "path": ".context/attachments/notes.txt"},
-			map[string]any{"filename": "no-id.txt"},
+			map[string]any{"assetId": "a1", "relativePath": ".context/attachments/assets/a1/Shot.PNG"},
+			map[string]any{"assetId": "a2", "relativePath": ".context/attachments/assets/a2/Pay run"},
+			map[string]any{"assetId": "a3"},
+			map[string]any{"relativePath": ".context/attachments/assets/no-id/x.png"},
 		}}),
 	})
 	got := turns[0].User.Attachments
-	want := []Attachment{{ID: "a1", Name: "shot.png", MimeType: "image/png", Size: 2048}, {ID: "a2", Name: "notes.txt"}}
+	want := []Attachment{{ID: "a1", Name: "Shot.PNG", MimeType: "image/png"}, {ID: "a2", Name: "Pay run"}, {ID: "a3"}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("attachments = %+v, want %+v", got, want)
 	}

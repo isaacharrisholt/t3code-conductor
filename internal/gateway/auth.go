@@ -29,9 +29,14 @@ const (
 // feature Conductor lacks never looks live. A client paired by link belongs to the person who
 // runs the gateway, so it may also link the gateway to T3 Connect (relay:configure). A T3 Connect
 // session gets the narrower grant T3's own server gives it.
+//
+// filesystem:read is the exception: Conductor's API reads no workspace files, but T3 loads an
+// image an agent's reply links by path only with it, and the gateway can serve those the agent
+// read itself (linkedImage). T3's other file features it lights up, such as opening a file from
+// a link, find nothing to read.
 var (
-	pairedPermissions  = []string{"orchestration:read", "orchestration:operate", "settings:write", "relay:read", "relay:write", "relay:configure"}
-	connectPermissions = []string{"orchestration:read", "orchestration:operate", "settings:write", "relay:read", "relay:write"}
+	pairedPermissions  = []string{"orchestration:read", "orchestration:operate", "settings:write", "filesystem:read", "relay:read", "relay:write", "relay:configure"}
+	connectPermissions = []string{"orchestration:read", "orchestration:operate", "settings:write", "filesystem:read", "relay:read", "relay:write"}
 	// The legacy `scopes` field of a session holds only these; `permissions` holds the rest.
 	legacyScopes = []string{"orchestration:read", "orchestration:operate", "relay:read", "relay:write", "terminal:operate", "access:read", "access:write"}
 )

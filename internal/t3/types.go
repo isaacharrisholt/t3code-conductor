@@ -192,9 +192,9 @@ type AppThread struct {
 	// Always sent, null before the first visit: clients read a missing field as a server that
 	// does not track visits, keep their own, and never send the gateway one.
 	LastVisitedAt *string `json:"lastVisitedAt"`
-	PinnedAt               *string        `json:"pinnedAt,omitempty"`
-	PinOrderKey            *string        `json:"pinOrderKey,omitempty"`
-	DeletedAt              *string        `json:"deletedAt"`
+	PinnedAt      *string `json:"pinnedAt,omitempty"`
+	PinOrderKey   *string `json:"pinOrderKey,omitempty"`
+	DeletedAt     *string `json:"deletedAt"`
 }
 
 type VisibleMessage struct {
@@ -211,7 +211,7 @@ type ThreadShell struct {
 	ActiveRunID               *string         `json:"activeRunId"`
 	Status                    string          `json:"status"`
 	LastError                 *string         `json:"lastError,omitempty"`
-	PendingRuntimeRequest     any             `json:"pendingRuntimeRequest"`
+	PendingRuntimeRequest     *PendingRequest `json:"pendingRuntimeRequest"`
 	LatestVisibleMessage      *VisibleMessage `json:"latestVisibleMessage"`
 	LatestUserMessageAt       *string         `json:"latestUserMessageAt"`
 	HasActionableProposedPlan bool            `json:"hasActionableProposedPlan"`
@@ -369,8 +369,43 @@ type TurnItem struct {
 	// file_change
 	FileName string `json:"fileName,omitempty"`
 
+	// user_input_request
+	RequestID      string          `json:"requestId,omitempty"`
+	Questions      []Question      `json:"questions,omitempty"`
+	QuestionAnswer *QuestionAnswer `json:"questionAnswer,omitempty"`
+
 	// error
 	Failure *Failure `json:"failure,omitempty"`
+}
+
+// Question is one question an agent asks the user.
+type Question struct {
+	ID          string           `json:"id"`
+	Header      string           `json:"header"`
+	Question    string           `json:"question"`
+	Options     []QuestionOption `json:"options"`
+	MultiSelect bool             `json:"multiSelect"`
+}
+
+type QuestionOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description"`
+}
+
+// QuestionAnswer is how the user answered a user_input_request, by question id.
+type QuestionAnswer struct {
+	RequestID               string            `json:"requestId"`
+	QuestionTextByID        map[string]string `json:"questionTextById"`
+	Answers                 map[string]string `json:"answers"`
+	AttachmentsByQuestionID map[string][]any  `json:"attachmentsByQuestionId"`
+}
+
+// PendingRequest is the shell row's summary of what the thread waits on.
+type PendingRequest struct {
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	CreatedAt string `json:"createdAt"`
+	Blocking  bool   `json:"blocking"`
 }
 
 type Failure struct {

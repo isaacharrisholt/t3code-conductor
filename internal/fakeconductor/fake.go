@@ -4,6 +4,7 @@
 package fakeconductor
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -54,6 +55,8 @@ type session struct {
 	turnID string
 	// Conductor reports a session idle for a moment after a send, until the turn starts.
 	starting bool
+	// The tool call of the question the agent last asked, and its text.
+	question, questionText string
 }
 
 // UserID is the member the fake's API key belongs to. Workspaces are theirs unless
@@ -194,10 +197,9 @@ func (f *Fake) appendPrompt(s *session, text string, attachmentIDs []string) str
 	if len(attachmentIDs) > 0 {
 		var attachments []map[string]any
 		for _, id := range attachmentIDs {
-			a := f.files[id]
+			// Real Conductor names only the file's id and where it put the file.
 			attachments = append(attachments, map[string]any{
-				"assetId": id, "filename": a.name, "contentType": a.contentType, "byteSize": a.size,
-				"path": ".context/attachments/" + a.name,
+				"assetId": id, "relativePath": ".context/attachments/assets/" + id + "/" + f.files[id].name,
 			})
 		}
 		content["attachments"] = attachments
@@ -273,6 +275,69 @@ func (f *Fake) Wake(sessionID string) {
 	f.agent(s, s.turnID, map[string]any{"type": "system", "subtype": "session_state_changed", "state": "running"})
 	f.agent(s, s.turnID, map[string]any{"type": "command_lifecycle", "state": "started", "wakeup_source": "schedule_wakeup"})
 	s.status = "working"
+}
+
+// ReadImage has a working session's agent read an image file, which Claude's Read tool returns
+// as a base64 image block.
+func (f *Fake) ReadImage(sessionID, path, mimeType string, data []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.sessions[sessionID]
+	toolID := f.id("tool")
+	f.agent(s, s.turnID, map[string]any{"type": "assistant", "message": map[string]any{"id": f.id("msg"), "role": "assistant", "content": []any{
+		map[string]any{"type": "tool_use", "id": toolID, "name": "Read", "input": map[string]any{"file_path": path}},
+	}}})
+	f.agent(s, s.turnID, map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []any{
+		map[string]any{"type": "tool_result", "tool_use_id": toolID, "content": []any{
+			map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": mimeType, "data": base64.StdEncoding.EncodeToString(data)}},
+		}},
+	}}})
+}
+
+// Say has a working session's agent write a reply, such as one that links an image it read.
+func (f *Fake) Say(sessionID, text string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.sessions[sessionID]
+	f.agent(s, s.turnID, map[string]any{"type": "assistant", "message": map[string]any{"id": f.id("msg"), "role": "assistant", "content": []any{
+		map[string]any{"type": "text", "text": text},
+	}}})
+}
+
+// Ask has a working session's agent ask the user a question with AskUserQuestion. Conductor
+// marks the session as needing action until its own app sends the answer; see Answer. Whether
+// the status API then says working is unverified.
+func (f *Fake) Ask(sessionID, header, question string, options ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.sessions[sessionID]
+	var opts []any
+	for _, o := range options {
+		opts = append(opts, map[string]any{"label": o, "description": "Choose " + o})
+	}
+	s.question = f.id("tool")
+	s.questionText = question
+	f.agent(s, s.turnID, map[string]any{"type": "assistant", "message": map[string]any{"id": f.id("msg"), "role": "assistant", "content": []any{
+		map[string]any{"type": "tool_use", "id": s.question, "name": "AskUserQuestion", "input": map[string]any{"questions": []any{
+			map[string]any{"question": question, "header": header, "multiSelect": false, "options": opts},
+		}}},
+	}}})
+	f.agent(s, s.turnID, map[string]any{"type": "system", "subtype": "session_state_changed", "state": "requires_action"})
+}
+
+// Answer answers the question a session's agent asked, as Conductor's own app does.
+func (f *Fake) Answer(sessionID, answer string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.sessions[sessionID]
+	f.agent(s, s.turnID, map[string]any{"type": "system", "subtype": "session_state_changed", "state": "running"})
+	f.agent(s, s.turnID, map[string]any{
+		"type": "user",
+		"message": map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": s.question, "content": fmt.Sprintf("The user answered: %q=%q.", s.questionText, answer)},
+		}},
+		"tool_use_result": map[string]any{"answers": map[string]any{s.questionText: answer}},
+	})
 }
 
 // Finish ends a session's running turn with an answer.

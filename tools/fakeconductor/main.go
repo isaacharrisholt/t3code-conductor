@@ -6,7 +6,11 @@
 package main
 
 import (
+	"bytes"
 	"flag"
+	"image"
+	"image/color"
+	"image/png"
 	"log"
 	"net/http"
 	"time"
@@ -31,7 +35,27 @@ func main() {
 	fake.AddSession("sess-archie", "ws-archie", "[Archie] Nightly triage", "Triage last night's issues.")
 	fake.AddSection("Archie", "ws-archie")
 	fake.Pin("ws-2")
+	// An agent that looked at a screenshot and now waits on a question.
+	fake.AddWorkspace("ws-3", "proj-1", "landing-page")
+	fake.AddSession("sess-4", "ws-3", "Tidy the landing page", "The landing page looks off. Take a look.")
+	fake.Wake("sess-4")
+	fake.ReadImage("sess-4", "/tmp/landing.png", "image/png", sampleScreenshot())
+	fake.Say("sess-4", "Here's the page as it stands, see `/tmp/landing.png`, with my notes in `/tmp/notes.md`:\n\n![Landing page](/tmp/landing.png)")
+	fake.Ask("sess-4", "Layout", "The hero overlaps the menu. How should I fix it?", "Shrink the hero", "Move the menu")
 
 	log.Printf("fake Conductor on http://%s (API key: test-key)", *listen)
 	log.Fatal(http.ListenAndServe(*listen, fake))
+}
+
+// sampleScreenshot is a small PNG to stand in for a screenshot.
+func sampleScreenshot() []byte {
+	img := image.NewRGBA(image.Rect(0, 0, 480, 270))
+	for y := range 270 {
+		for x := range 480 {
+			img.Set(x, y, color.RGBA{R: uint8(x / 2), G: uint8(y), B: 160, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
 }
