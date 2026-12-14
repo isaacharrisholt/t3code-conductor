@@ -223,6 +223,7 @@ func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 func (s *Server) config(r *http.Request) t3.ServerConfig {
 	s.hub.mu.Lock()
 	problem := s.hub.problemLocked()
+	catalogue := s.hub.catalogue
 	s.hub.mu.Unlock()
 	home, _ := os.UserHomeDir()
 	return t3.ServerConfig{
@@ -232,7 +233,7 @@ func (s *Server) config(r *http.Request) t3.ServerConfig {
 		KeybindingsConfigPath: firstNonEmpty(home, "/") + "/.config/t3code-conductor/keybindings.json",
 		Keybindings:           []any{},
 		Issues:                []any{},
-		Providers:             providers(s.hub.nowString(), problem == "", problem),
+		Providers:             catalogue.providers(s.hub.nowString(), problem == "", problem),
 		AvailableEditors:      []string{},
 		Observability:         t3.Observability{LogsDirectoryPath: firstNonEmpty(home, "/")},
 		Settings:              s.settings(),

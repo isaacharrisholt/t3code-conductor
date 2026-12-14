@@ -83,6 +83,13 @@ func OpenStore(path string) (*Store, error) {
 		if err := json.Unmarshal(raw, &s.data); err != nil {
 			return nil, err
 		}
+		// Translate saved model preferences before the first config snapshot.
+		if s.data.Settings != nil {
+			s.data.Settings, err = applySettingsPatch(s.data.Settings, nil)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	if s.data.EnvironmentID == "" {
 		s.data.EnvironmentID = "conductor-" + randomToken(8)

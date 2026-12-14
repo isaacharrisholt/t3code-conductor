@@ -486,17 +486,13 @@ func (f *Fake) listWorkspaces(r *http.Request) []conductor.Workspace {
 }
 
 func (f *Fake) createWorkspace(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		ProjectID string `json:"projectId"`
-		Message   string `json:"message"`
-		Model     string `json:"model"`
-	}
+	var in conductor.CreateWorkspaceInput
 	_ = json.NewDecoder(r.Body).Decode(&in)
 	wsID := f.id("workspace")
 	now := f.stamp()
 	// Conductor prepares a new workspace's machine before it is ready; see advanceSetup.
 	f.workspaces[wsID] = &conductor.Workspace{ID: wsID, ProjectID: in.ProjectID, Name: "new-workspace-" + wsID, State: "initializing", LifecycleStep: "preparing", RepoURL: f.remoteOf(in.ProjectID), CreatedAt: now, LastActivityAt: now, CreatorID: UserID}
-	s := &session{Session: conductor.Session{ID: f.id("session"), Name: "New session", Model: in.Model}, workspaceID: wsID, status: "idle"}
+	s := &session{Session: newSession(f.id("session"), "New session", in.ModelChoice), workspaceID: wsID, status: "idle"}
 	f.sessions[s.ID] = s
 	if in.Message != "" {
 		f.startTurn(s, f.id("prompt"), in.Message)
@@ -529,21 +525,18 @@ func (f *Fake) storage(w http.ResponseWriter, r *http.Request, id string) {
 	}
 }
 
+func newSession(id, name string, choice conductor.ModelChoice) conductor.Session {
+	return conductor.Session{ID: id, Name: name, Model: choice.Model, Effort: choice.Effort, FastMode: choice.FastMode != nil && *choice.FastMode}
+}
+
 func (f *Fake) createSession(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		WorkspaceID string `json:"workspaceId"`
-		SessionID   string `json:"sessionId"`
-		Name        string `json:"name"`
-		Model       string `json:"model"`
-		MessageID   string `json:"messageId"`
-		Message     string `json:"message"`
-	}
+	var in conductor.CreateSessionInput
 	_ = json.NewDecoder(r.Body).Decode(&in)
 	if f.workspaces[in.WorkspaceID] == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"userMessage": "No such workspace."})
 		return
 	}
-	s := &session{Session: conductor.Session{ID: firstNonEmpty(in.SessionID, f.id("session")), Name: in.Name, Model: in.Model}, workspaceID: in.WorkspaceID, status: "idle"}
+	s := &session{Session: newSession(firstNonEmpty(in.SessionID, f.id("session")), in.Name, in.ModelChoice), workspaceID: in.WorkspaceID, status: "idle"}
 	f.sessions[s.ID] = s
 	if in.Message != "" {
 		f.startTurn(s, firstNonEmpty(in.MessageID, f.id("prompt")), in.Message)

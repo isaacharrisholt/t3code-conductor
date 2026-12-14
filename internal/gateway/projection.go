@@ -15,6 +15,7 @@ import (
 // workspace is the thread's worktree.
 type Thread struct {
 	Session   conductor.Session
+	model     *model
 	Workspace conductor.Workspace
 	// idle | working | error. Empty until read; Conductor has no list of statuses.
 	Status      string
@@ -135,9 +136,8 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func (th *Thread) appThread(projectID string) t3.AppThread {
+func (th *Thread) appThread(projectID string, sel t3.ModelSelection) t3.AppThread {
 	id := th.Session.ID
-	sel := selectionOf(th.Session)
 	settled := th.settledAt()
 	thread := t3.AppThread{
 		CreatedBy:              "user",
@@ -282,8 +282,12 @@ func isActiveRun(status string) bool {
 // Projection is the thread's whole state as T3's thread view reads it.
 func (th *Thread) Projection(projectID string) t3.ThreadProjection {
 	id := th.Session.ID
-	thread := th.appThread(projectID)
-	sel := thread.ModelSelection
+	m := th.model
+	if m == nil {
+		m = initialCatalogue.sessionModel(th.Session.Model)
+	}
+	sel := m.selection(th.Session)
+	thread := th.appThread(projectID, sel)
 	ptID := providerThreadID(id)
 	preamble, runs := th.runsOf()
 
@@ -373,7 +377,7 @@ func (th *Thread) Projection(projectID string) t3.ThreadProjection {
 		status = "running"
 	}
 	p.ProviderSessions = []t3.ProviderSession{{
-		ID: providerSessionID(id), Driver: agentForModel(sel.Model).Driver, ProviderInstanceID: sel.InstanceID,
+		ID: providerSessionID(id), Driver: m.agent.Driver, ProviderInstanceID: sel.InstanceID,
 		Status: status, Cwd: workspacePath(th.Workspace.ID), Model: t3.Ptr(sel.Model),
 		Capabilities: providerCapabilities, CreatedAt: thread.CreatedAt, UpdatedAt: thread.UpdatedAt,
 	}}
@@ -382,7 +386,7 @@ func (th *Thread) Projection(projectID string) t3.ThreadProjection {
 		ptStatus = "active"
 	}
 	pt := t3.ProviderThread{
-		ID: ptID, Driver: agentForModel(sel.Model).Driver, ProviderInstanceID: sel.InstanceID,
+		ID: ptID, Driver: m.agent.Driver, ProviderInstanceID: sel.InstanceID,
 		ProviderSessionID: t3.Ptr(providerSessionID(id)), AppThreadID: t3.Ptr(id),
 		NativeThreadRef: &t3.NativeRef{Driver: "conductor", NativeID: id, Strength: "strong"},
 		Status:          ptStatus, HandoffIDs: []string{}, CreatedAt: thread.CreatedAt, UpdatedAt: thread.UpdatedAt,

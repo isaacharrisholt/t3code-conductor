@@ -11,7 +11,7 @@ func TestSettingsPatches(t *testing.T) {
 		want  string // the keys this test checks, as JSON
 	}{
 		{`{"setModelFavorites":[{"provider":"conductor-claude","model":"opus-5-5-1m","favorite":true},{"provider":"conductor-codex","model":"gpt-6-sol","favorite":true}]}`,
-			`{"favorites":[{"model":"opus-5-5-1m","provider":"conductor-claude"},{"model":"gpt-6-sol","provider":"conductor-codex"}]}`},
+			`{"favorites":[{"model":"claude-opus-5-5","provider":"conductor-claude"},{"model":"gpt-6-sol","provider":"conductor-codex"}]}`},
 		{`{"setModelFavorites":[{"provider":"conductor-claude","model":"opus-5-5-1m","favorite":false}]}`,
 			`{"favorites":[{"model":"gpt-6-sol","provider":"conductor-codex"}]}`},
 		{`{"setModelsHidden":[{"provider":"conductor-cursor","model":"auto","hidden":true}],"setProviderModelOrder":{"provider":"conductor-codex","modelOrder":["gpt-6-sol","gpt-6-luna"]}}`,
@@ -61,7 +61,7 @@ func TestSettingsOverRPC(t *testing.T) {
 	}
 	update := config.until(func(v map[string]any) bool { return v["type"] == "settingsUpdated" })
 	favorites := update["payload"].(map[string]any)["settings"].(map[string]any)["favorites"]
-	if mustJSON(favorites) != `[{"model":"opus-5-5-1m","provider":"conductor-claude"}]` {
+	if mustJSON(favorites) != `[{"model":"claude-opus-5-5","provider":"conductor-claude"}]` {
 		t.Fatalf("favourites = %s", mustJSON(favorites))
 	}
 	if got := c.call("server.getSettings", map[string]any{})["value"].(map[string]any)["favorites"]; mustJSON(got) != mustJSON(favorites) {
@@ -72,5 +72,29 @@ func TestSettingsOverRPC(t *testing.T) {
 	cause, _ := exit["cause"].([]any)
 	if exit["_tag"] != "Failure" || len(cause) == 0 || cause[0].(map[string]any)["_tag"] != "Fail" {
 		t.Fatalf("an unsupported setting was not refused: %s", mustJSON(exit))
+	}
+}
+
+func TestReopenWithOldModelIDs(t *testing.T) {
+	store := newEnv(t).hub.store
+	_, err := store.UpdateSettings(func(_ map[string]any) (map[string]any, error) {
+		return map[string]any{
+			"favorites":                []modelRef{{"conductor-claude", "opus-4-8-1m"}, {"conductor-claude", "opus-4-8"}},
+			"providerModelPreferences": map[string]modelPreference{"conductor-claude": {HiddenModels: []string{"sonnet-4-6-1m"}, ModelOrder: []string{"opus-4-8", "fable-5-2", "opus-4-8-1m"}}},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenStore(store.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := reopened.Settings()
+	if got := mustJSON(settings["favorites"]); got != `[{"model":"claude-opus-4-8","provider":"conductor-claude"}]` {
+		t.Fatal(got)
+	}
+	if got := mustJSON(settings["providerModelPreferences"]); got != `{"conductor-claude":{"hiddenModels":["claude-sonnet-4-6"],"modelOrder":["claude-opus-4-8","claude-fable-5-2"]}}` {
+		t.Fatal(got)
 	}
 }

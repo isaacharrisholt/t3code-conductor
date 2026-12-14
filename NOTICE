@@ -8,6 +8,7 @@ This product includes material derived from T3 Code (https://github.com/pingdotg
 - internal/t3: Go wire types written from those contracts.
 - internal/gateway: the relay JWT, DPoP and repository identity handling (relayjwt.go,
   dpop.go, repository.go), ported from T3 Code's TypeScript.
+- internal/gateway/models.json: model metadata from T3 Code's public model manifest.
 
 T3 Code is licensed under the MIT License:
 

@@ -1,136 +1,215 @@
 package gateway
 
 import (
+	"context"
+	_ "embed"
 	"encoding/json"
+	"net/http"
+	"reflect"
+	"slices"
 	"strings"
+	"time"
 
-	"github.com/isaacharrisholt/t3code-conductor/internal/conductor"
+	"github.com/isaacharrisholt/t3code-conductor/internal/catalogue"
 	"github.com/isaacharrisholt/t3code-conductor/internal/t3"
 )
 
-// Each Conductor agent is its own T3 provider instance on the matching built-in driver, so
-// stock clients draw the right icon.
-type agent struct {
-	Name       string // Conductor's agent id
-	InstanceID string
-	Driver     string
-	Label      string
-	Efforts    []string
-	// Empty when Conductor picks.
-	DefaultEffort string
+//go:generate go run ../../tools/model-snapshot
+//go:embed models.json
+var bundledModels []byte
+
+type model struct {
+	t3.Model
+	agent catalogue.Provider
+	// Conductor gives some Claude models two ids for the same T3 slug.
+	id, longID string
 }
 
-var agents = []agent{
-	{Name: "claude", InstanceID: "conductor-claude", Driver: "claudeAgent", Label: "Claude", Efforts: []string{"low", "medium", "high", "xhigh", "max"}, DefaultEffort: "high"},
-	{Name: "codex", InstanceID: "conductor-codex", Driver: "codex", Label: "Codex", Efforts: []string{"none", "low", "medium", "high", "xhigh"}, DefaultEffort: "high"},
-	{Name: "cursor", InstanceID: "conductor-cursor", Driver: "cursor", Label: "Cursor", Efforts: []string{"low", "medium", "high", "xhigh"}},
+type modelCatalogue struct {
+	models           map[string]*model // by T3 slug
+	order            []string
+	defaultSelection t3.ModelSelection
 }
 
-// The agent/model pairs `POST /v0/sessions` accepts, from Conductor's OpenAPI description.
-// Model ids are unique across agents.
-var models = []struct {
-	Agent, Model, Name string
-	FastMode           bool
-}{
-	{"claude", "opus-5-5-1m", "Claude Opus 5.5 (1M)", true},
-	{"claude", "fable-5-2", "Claude Fable 5.2", true},
-	{"claude", "fable-5-1", "Claude Fable 5.1", false},
-	{"claude", "fable-5", "Claude Fable 5", false},
-	{"claude", "opus-5-1m", "Claude Opus 5 (1M)", true},
-	{"claude", "opus-4-8-1m", "Claude Opus 4.8 (1M)", true},
-	{"claude", "opus-4-8", "Claude Opus 4.8", true},
-	{"claude", "opus-4-7-1m", "Claude Opus 4.7 (1M)", true},
-	{"claude", "opus-4-7", "Claude Opus 4.7", true},
-	{"claude", "opus-4-6-1m", "Claude Opus 4.6 (1M)", true},
-	{"claude", "sonnet-5-5-1m", "Claude Sonnet 5.5 (1M)", false},
-	{"claude", "sonnet-5-1m", "Claude Sonnet 5 (1M)", false},
-	{"claude", "sonnet-4-6-1m", "Claude Sonnet 4.6 (1M)", false},
-	{"claude", "sonnet-4-6", "Claude Sonnet 4.6", false},
-	{"claude", "haiku-5-5-1m", "Claude Haiku 5.5 (1M)", false},
-	{"claude", "haiku-4-5", "Claude Haiku 4.5", false},
-	{"codex", "gpt-6.2-astra", "GPT-6.2 Astra", true},
-	{"codex", "gpt-6.2-sol", "GPT-6.2 Sol", true},
-	{"codex", "gpt-6-astra", "GPT-6 Astra", true},
-	{"codex", "gpt-6.1-sol", "GPT-6.1 Sol", true},
-	{"codex", "gpt-6.1-terra", "GPT-6.1 Terra", true},
-	{"codex", "gpt-6-sol", "GPT-6 Sol", true},
-	{"codex", "gpt-6-luna", "GPT-6 Luna", true},
-	{"codex", "gpt-5.6-sol", "GPT-5.6 Sol", true},
-	{"codex", "gpt-5.6-terra", "GPT-5.6 Terra", true},
-	{"codex", "gpt-5.6-luna", "GPT-5.6 Luna", true},
-	{"codex", "gpt-5.5", "GPT-5.5", true},
-	{"codex", "gpt-5.4", "GPT-5.4", true},
-	{"codex", "gpt-5.3-codex", "GPT-5.3 Codex", true},
-	{"codex", "gpt-5.3-codex-spark", "GPT-5.3 Codex Spark", true},
-	{"codex", "gpt-5.2-codex", "GPT-5.2 Codex", true},
-	{"codex", "gpt-daybreak-blue-latest", "GPT Daybreak Blue", true},
-	{"cursor", "auto", "Cursor Auto", true},
-	{"cursor", "composer-2.5", "Cursor Composer 2.5", true},
-	{"cursor", "grok-4.7", "Cursor Grok 4.7", true},
-	{"cursor", "grok-4.6", "Cursor Grok 4.6", true},
-	{"cursor", "grok-4.5", "Cursor Grok 4.5", true},
+func bundledSources() catalogue.Sources {
+	var sources catalogue.Sources
+	if err := json.Unmarshal(bundledModels, &sources); err != nil {
+		panic(err)
+	}
+	return sources
 }
 
-const (
-	effortOption   = "reasoningEffort"
-	fastModeOption = "fastMode"
-	defaultModel   = "opus-5-5-1m"
-)
+var initialCatalogue = buildCatalogue(bundledSources())
+
+func (h *Hub) refreshModels(ctx context.Context) {
+	sources := bundledSources()
+	for {
+		delay := time.Hour
+		if err := sources.Refresh(ctx, http.DefaultClient); err != nil && ctx.Err() == nil {
+			h.log.Warn("keeping previous model data for unavailable sources", "error", err)
+			delay = 5 * time.Minute
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		h.setCatalogue(buildCatalogue(sources))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (h *Hub) setCatalogue(next *modelCatalogue) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !reflect.DeepEqual(h.catalogue, next) {
+		h.catalogue = next
+		h.publishLocked()
+		h.configChanged()
+	}
+}
+
+// Claude's context length is an option in T3. A fixed 1M window needs no
+// option at all. Other agents already use their T3 model ids.
+func claudeSlug(id string) string {
+	return "claude-" + strings.TrimSuffix(strings.TrimPrefix(id, "claude-"), "-1m")
+}
+
+func buildCatalogue(s catalogue.Sources) *modelCatalogue {
+	c := &modelCatalogue{models: map[string]*model{}}
+	metadata := map[string]catalogue.Model{}
+	rank := map[string]int{}
+	for _, info := range s.T3 {
+		metadata[info.Slug] = info
+		rank[info.Slug] = len(rank) + 1
+	}
+	for i, info := range s.Codex {
+		m := metadata[info.Slug]
+		m.Efforts, m.DefaultEffort = info.Efforts, info.DefaultEffort
+		metadata[info.Slug] = m
+		rank[info.Slug] = i + 1
+	}
+	for _, a := range catalogue.Providers {
+		source := s.Conductor[a.Name]
+		for _, id := range source.Models {
+			slug := id
+			if a.Name == "claude" {
+				slug = claudeSlug(id)
+			}
+			m := c.models[slug]
+			if m == nil {
+				info := metadata[slug]
+				m = &model{agent: a, Model: t3.Model{Slug: slug, Name: firstNonEmpty(info.Name, modelName(slug)), IsLegacy: info.Legacy}}
+				c.models[slug] = m
+				c.order = append(c.order, slug)
+			}
+			if a.Name == "claude" && strings.HasSuffix(id, "-1m") {
+				m.longID = id
+			} else {
+				m.id = id
+			}
+		}
+	}
+	// Use native catalogue order where known, keeping new releases ahead of legacy models.
+	slices.SortStableFunc(c.order, func(a, b string) int {
+		if c.models[a].IsLegacy != c.models[b].IsLegacy {
+			if c.models[a].IsLegacy {
+				return 1
+			}
+			return -1
+		}
+		if rank[a] == 0 || rank[b] == 0 {
+			return rank[b] - rank[a]
+		}
+		return rank[a] - rank[b]
+	})
+	for _, slug := range c.order {
+		m := c.models[slug]
+		m.Capabilities = m.capabilities(s.Conductor[m.agent.Name], metadata[slug])
+	}
+	def := c.models[s.DefaultClaude]
+	if def == nil || def.agent.Name != "claude" {
+		def = c.models[claudeSlug(s.Conductor["claude"].Models[0])]
+	}
+	def.IsDefault = true
+	c.defaultSelection = t3.ModelSelection{InstanceID: def.agent.InstanceID, Model: def.Slug}
+	return c
+}
+
+// New releases can reach Conductor before T3's manifest.
+func modelName(slug string) string {
+	words := strings.Split(slug, "-")
+	for i, word := range words {
+		if word == "gpt" {
+			words[i] = "GPT"
+		} else if word != "" {
+			words[i] = strings.ToUpper(word[:1]) + word[1:]
+		}
+	}
+	if words[0] == "Claude" && len(words) == 4 {
+		return strings.Join(words[:3], " ") + "." + words[3]
+	}
+	return strings.Join(words, " ")
+}
 
 var effortLabels = map[string]string{
-	"none": "None", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra High", "max": "Max",
+	"none": "None", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra High", "max": "Max", "ultra": "Ultra",
 }
 
-func agentNamed(name string) agent {
-	for _, a := range agents {
-		if a.Name == name {
-			return a
+func (m *model) capabilities(source catalogue.Agent, info catalogue.Model) t3.ModelCapabilities {
+	opts := []t3.OptionDescriptor{}
+	effort := t3.OptionDescriptor{ID: "reasoningEffort", Label: "Reasoning", Type: "select", Role: "reasoning"}
+	if m.agent.Name == "claude" {
+		effort.ID = "effort"
+	}
+	defaultEffort := info.DefaultEffort
+	if defaultEffort == "" && m.agent.Name != "cursor" {
+		defaultEffort = "high"
+	}
+	ultracode := false
+	for _, level := range source.Efforts {
+		// Without model-specific metadata, only offer unconditional levels.
+		if info.Efforts != nil {
+			if !slices.Contains(info.Efforts, level) {
+				continue
+			}
+		} else if (m.agent.Name == "codex" && (level == "max" || level == "ultra")) || level == "ultracode" {
+			continue
+		}
+		if level == "ultracode" {
+			ultracode = true
+		} else if label, ok := effortLabels[level]; ok {
+			effort.Options = append(effort.Options, t3.SelectOption{ID: level, Label: label, IsDefault: level == defaultEffort})
 		}
 	}
-	return agents[0]
-}
-
-func agentForInstance(instanceID string) (agent, bool) {
-	for _, a := range agents {
-		if a.InstanceID == instanceID {
-			return a, true
+	if len(effort.Options) > 0 {
+		opts = append(opts, effort)
+	}
+	if ultracode {
+		opts = append(opts, t3.OptionDescriptor{ID: "ultracode", Label: "Ultracode", Type: "boolean"})
+	}
+	if (m.id == "" || slices.Contains(source.Fast, m.id)) && (m.longID == "" || slices.Contains(source.Fast, m.longID)) {
+		if m.agent.Name == "codex" {
+			opts = append(opts, t3.OptionDescriptor{ID: "serviceTier", Label: "Service Tier", Type: "select", Options: []t3.SelectOption{
+				{ID: "default", Label: "Standard", IsDefault: true}, {ID: "priority", Label: "Fast"},
+			}})
+		} else {
+			opts = append(opts, t3.OptionDescriptor{ID: "fastMode", Label: "Fast Mode", Type: "boolean"})
 		}
 	}
-	return agent{}, false
+	if m.id != "" && m.longID != "" {
+		opts = append(opts, t3.OptionDescriptor{ID: "contextWindow", Label: "Context Window", Type: "select", Options: []t3.SelectOption{
+			{ID: "200k", Label: "200k", IsDefault: info.DefaultContext == "200k"}, {ID: "1m", Label: "1M", IsDefault: info.DefaultContext != "200k"},
+		}})
+	}
+	return t3.ModelCapabilities{OptionDescriptors: opts}
 }
 
-// agentForModel names the agent that runs a model, guessing from the name for models newer
-// than the catalogue.
-func agentForModel(model string) agent {
-	for _, m := range models {
-		if m.Model == model {
-			return agentNamed(m.Agent)
-		}
-	}
-	switch lower := strings.ToLower(model); {
-	case strings.HasPrefix(lower, "gpt"), strings.HasPrefix(lower, "o3"), strings.HasPrefix(lower, "o4"):
-		return agentNamed("codex")
-	case strings.HasPrefix(lower, "auto"), strings.HasPrefix(lower, "composer"), strings.HasPrefix(lower, "grok"):
-		return agentNamed("cursor")
-	}
-	return agentNamed("claude")
-}
-
-func modelCapabilities(a agent, fastMode bool) t3.ModelCapabilities {
-	effort := t3.OptionDescriptor{ID: effortOption, Label: "Reasoning", Type: "select", Role: "reasoning"}
-	for _, level := range a.Efforts {
-		effort.Options = append(effort.Options, t3.SelectOption{ID: level, Label: effortLabels[level], IsDefault: level == a.DefaultEffort})
-	}
-	descriptors := []t3.OptionDescriptor{effort}
-	if fastMode {
-		descriptors = append(descriptors, t3.OptionDescriptor{ID: fastModeOption, Label: "Fast mode", Type: "boolean"})
-	}
-	return t3.ModelCapabilities{OptionDescriptors: descriptors}
-}
-
-func providers(checkedAt string, connected bool, problem string) []t3.Provider {
-	out := make([]t3.Provider, 0, len(agents))
-	for _, a := range agents {
+func (c *modelCatalogue) providers(checkedAt string, connected bool, problem string) []t3.Provider {
+	out := make([]t3.Provider, 0, len(catalogue.Providers))
+	for _, a := range catalogue.Providers {
 		p := t3.Provider{
 			InstanceID:            a.InstanceID,
 			Driver:                a.Driver,
@@ -148,77 +227,19 @@ func providers(checkedAt string, connected bool, problem string) []t3.Provider {
 			p.Auth.Status = "unauthenticated"
 			p.Message = problem
 		}
-		for _, m := range models {
-			if m.Agent != a.Name {
-				continue
+		for _, slug := range c.order {
+			if m := c.models[slug]; m.agent == a {
+				p.Models = append(p.Models, m.Model)
 			}
-			p.Models = append(p.Models, t3.Model{
-				Slug:         m.Model,
-				Name:         m.Name,
-				IsDefault:    m.Model == defaultModel,
-				Capabilities: modelCapabilities(a, m.FastMode),
-			})
 		}
 		out = append(out, p)
 	}
 	return out
 }
 
-// modelChoice is the Conductor agent, model, effort and fast mode a T3 selection asks for.
-func modelChoice(sel t3.ModelSelection) conductor.ModelChoice {
-	a := agentForModel(sel.Model)
-	if byInstance, ok := agentForInstance(sel.InstanceID); ok && sel.Model == "" {
-		a = byInstance
-	}
-	choice := conductor.ModelChoice{Agent: a.Name, Model: sel.Model}
-	for _, opt := range sel.Options {
-		switch opt.ID {
-		case effortOption:
-			var effort string
-			if json.Unmarshal(opt.Value, &effort) == nil {
-				for _, level := range a.Efforts {
-					if level == effort {
-						choice.Effort = effort
-					}
-				}
-			}
-		case fastModeOption:
-			var fast bool
-			if json.Unmarshal(opt.Value, &fast) == nil {
-				choice.FastMode = &fast
-			}
-		}
-	}
-	return choice
-}
-
-// selectionOf is the T3 selection a Conductor session runs on.
-func selectionOf(s conductor.Session) t3.ModelSelection {
-	model := s.Model
-	if model == "" {
-		model = defaultModel
-	}
-	a := agentForModel(model)
-	sel := t3.ModelSelection{InstanceID: a.InstanceID, Model: model}
-	if s.Effort != "" {
-		sel.Options = append(sel.Options, t3.OptionSelection{ID: effortOption, Value: jsonString(s.Effort)})
-	}
-	if s.FastMode {
-		sel.Options = append(sel.Options, t3.OptionSelection{ID: fastModeOption, Value: json.RawMessage("true")})
-	}
-	return sel
-}
-
-func jsonString(s string) json.RawMessage {
-	b, _ := json.Marshal(s)
-	return b
-}
-
-// providerInstanceSettings enables each agent's instance in the settings clients read. A
-// client treats an instance that is not its driver's default as off unless settings say so.
 func providerInstanceSettings() map[string]any {
 	out := map[string]any{}
-	for _, a := range agents {
+	for _, a := range catalogue.Providers {
 		out[a.InstanceID] = map[string]any{"driver": a.Driver, "enabled": true, "displayName": "Conductor " + a.Label}
 	}
 	return out

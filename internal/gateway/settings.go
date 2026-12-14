@@ -39,6 +39,26 @@ type modelPreference struct {
 	ModelOrder   []string `json:"modelOrder"`
 }
 
+// Older clients saved Conductor's raw ids. When two context sizes become
+// one model, keep the first occurrence in the user's order.
+func (r modelRef) canonical() modelRef {
+	if r.Provider == "conductor-claude" && r.Model != "" {
+		r.Model = claudeSlug(r.Model)
+	}
+	return r
+}
+
+func canonicalModels(provider string, ids []string) []string {
+	out := ids[:0]
+	for _, id := range ids {
+		ref := modelRef{provider, id}.canonical()
+		if !slices.Contains(out, ref.Model) {
+			out = append(out, ref.Model)
+		}
+	}
+	return out
+}
+
 // applySettingsPatch applies a T3 settings patch, as T3's applyServerSettingsPatch does
 // (packages/shared/src/serverSettings.ts at v0.1.12), to the settings the gateway keeps.
 func applySettingsPatch(current map[string]any, patch map[string]any) (map[string]any, error) {
@@ -76,6 +96,13 @@ func applySettingsPatch(current map[string]any, patch map[string]any) (map[strin
 	if !haveFavorites && migrate.Favorites != nil {
 		favorites, haveFavorites = migrate.Favorites, true
 	}
+	original := favorites
+	favorites = favorites[:0]
+	for _, ref := range original {
+		if ref = ref.canonical(); !slices.Contains(favorites, ref) {
+			favorites = append(favorites, ref)
+		}
+	}
 	var favoriteChanges []struct {
 		modelRef
 		Favorite bool `json:"favorite"`
@@ -85,6 +112,7 @@ func applySettingsPatch(current map[string]any, patch map[string]any) (map[strin
 	}
 	for _, change := range favoriteChanges {
 		haveFavorites = true
+		change.modelRef = change.canonical()
 		i := slices.Index(favorites, change.modelRef)
 		switch {
 		case change.Favorite && i < 0:
@@ -109,6 +137,11 @@ func applySettingsPatch(current map[string]any, patch map[string]any) (map[strin
 	if !havePreferences && migrate.ProviderModelPreferences != nil {
 		preferences, havePreferences = migrate.ProviderModelPreferences, true
 	}
+	for provider, p := range preferences {
+		p.HiddenModels = canonicalModels(provider, p.HiddenModels)
+		p.ModelOrder = canonicalModels(provider, p.ModelOrder)
+		preferences[provider] = normalisePreference(p)
+	}
 	var hiddenChanges []struct {
 		modelRef
 		Hidden bool `json:"hidden"`
@@ -130,6 +163,7 @@ func applySettingsPatch(current map[string]any, patch map[string]any) (map[strin
 		havePreferences = true
 	}
 	for _, change := range hiddenChanges {
+		change.modelRef = change.canonical()
 		p := preferences[change.Provider]
 		p.HiddenModels = slices.DeleteFunc(slices.Clone(p.HiddenModels), func(m string) bool { return m == change.Model })
 		if change.Hidden {
@@ -139,7 +173,7 @@ func applySettingsPatch(current map[string]any, patch map[string]any) (map[strin
 	}
 	if orderChange != nil {
 		p := preferences[orderChange.Provider]
-		p.ModelOrder = slices.Clone(orderChange.ModelOrder)
+		p.ModelOrder = canonicalModels(orderChange.Provider, orderChange.ModelOrder)
 		preferences[orderChange.Provider] = normalisePreference(p)
 	}
 

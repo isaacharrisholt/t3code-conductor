@@ -1,0 +1,638 @@
+{
+  "Conductor": {
+    "antigravity": {
+      "Models": [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-argon",
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
+        "gemini-3.1-pro"
+      ],
+      "Efforts": null,
+      "Fast": null
+    },
+    "claude": {
+      "Models": [
+        "fable-5-2",
+        "fable-5-1",
+        "fable-5",
+        "opus-5-5-1m",
+        "opus-5-1m",
+        "opus-4-8-1m",
+        "opus-4-8",
+        "opus-4-7-1m",
+        "opus-4-7",
+        "opus-4-6-1m",
+        "sonnet-5-5-1m",
+        "sonnet-5-1m",
+        "sonnet-4-6-1m",
+        "sonnet-4-6",
+        "haiku-5-5-1m",
+        "haiku-4-5"
+      ],
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultracode"
+      ],
+      "Fast": [
+        "fable-5-2",
+        "opus-5-5-1m",
+        "opus-5-1m",
+        "opus-4-8-1m",
+        "opus-4-8",
+        "opus-4-7-1m",
+        "opus-4-7",
+        "opus-4-6-1m"
+      ]
+    },
+    "codex": {
+      "Models": [
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gpt-5.3-codex-spark",
+        "gpt-5.3-codex",
+        "gpt-5.2-codex",
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6-astra",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-daybreak-blue-latest"
+      ],
+      "Efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "Fast": [
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gpt-5.3-codex-spark",
+        "gpt-5.3-codex",
+        "gpt-5.2-codex",
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6-astra",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-daybreak-blue-latest"
+      ]
+    },
+    "cursor": {
+      "Models": [
+        "auto",
+        "composer-2.5",
+        "grok-4.7",
+        "grok-4.6",
+        "grok-4.5"
+      ],
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "Fast": [
+        "auto",
+        "composer-2.5",
+        "grok-4.7",
+        "grok-4.6",
+        "grok-4.5"
+      ]
+    }
+  },
+  "T3": [
+    {
+      "Slug": "claude-opus-5-5",
+      "Name": "Claude Opus 5.5",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultracode",
+        "ultrathink"
+      ],
+      "DefaultEffort": "medium"
+    },
+    {
+      "Slug": "claude-sonnet-5-5",
+      "Name": "Claude Sonnet 5.5",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultracode",
+        "ultrathink"
+      ],
+      "DefaultEffort": "high"
+    },
+    {
+      "Slug": "claude-fable-5-2",
+      "Name": "Claude Fable 5.2",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultracode",
+        "ultrathink"
+      ],
+      "DefaultEffort": "medium"
+    },
+    {
+      "Slug": "claude-fable-5-1",
+      "Name": "Claude Fable 5.1",
+      "Legacy": true,
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultracode",
+        "ultrathink"
+      ],
+      "DefaultEffort": "medium"
+    },
+    {
+      "Slug": "claude-fable-5",
+      "Name": "Claude Fable 5",
+      "Legacy": true,
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultracode",
+        "ultrathink"
+      ],
+      "DefaultEffort": "medium"
+    },
+    {
+      "Slug": "claude-opus-5",
+      "Name": "Claude Opus 5",
+      "Legacy": true,
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultracode",
+        "ultrathink"
+      ],
+      "DefaultEffort": "high"
+    },
+    {
+      "Slug": "claude-opus-4-8",
+      "Name": "Claude Opus 4.8",
+      "Legacy": true,
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultracode",
+        "ultrathink"
+      ],
+      "DefaultEffort": "high"
+    },
+    {
+      "Slug": "claude-opus-4-7",
+      "Name": "Claude Opus 4.7",
+      "Legacy": true,
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultrathink"
+      ],
+      "DefaultEffort": "xhigh"
+    },
+    {
+      "Slug": "claude-opus-4-6",
+      "Name": "Claude Opus 4.6",
+      "Legacy": true,
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "max",
+        "ultrathink"
+      ],
+      "DefaultEffort": "high",
+      "DefaultContext": "1m"
+    },
+    {
+      "Slug": "claude-opus-4-5",
+      "Name": "Claude Opus 4.5",
+      "Legacy": true,
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "DefaultEffort": "high"
+    },
+    {
+      "Slug": "claude-sonnet-5",
+      "Name": "Claude Sonnet 5",
+      "Legacy": true,
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultrathink"
+      ],
+      "DefaultEffort": "high"
+    },
+    {
+      "Slug": "claude-sonnet-4-6",
+      "Name": "Claude Sonnet 4.6",
+      "Legacy": true,
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "max",
+        "ultrathink"
+      ],
+      "DefaultEffort": "high",
+      "DefaultContext": "200k"
+    },
+    {
+      "Slug": "claude-haiku-5-5",
+      "Name": "Claude Haiku 5.5",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultracode",
+        "ultrathink"
+      ],
+      "DefaultEffort": "medium"
+    },
+    {
+      "Slug": "claude-haiku-4-5",
+      "Name": "Claude Haiku 4.5",
+      "Legacy": true,
+      "Efforts": []
+    },
+    {
+      "Slug": "gpt-6.3-astra",
+      "Name": "GPT-6.3 Astra",
+      "Efforts": null
+    },
+    {
+      "Slug": "gpt-6.1-sol",
+      "Name": "GPT-6.1 Sol",
+      "Efforts": null
+    },
+    {
+      "Slug": "gpt-6-astra",
+      "Name": "GPT-6 Astra",
+      "Efforts": null
+    },
+    {
+      "Slug": "gpt-6-luna",
+      "Name": "GPT-6 Luna",
+      "Efforts": null
+    },
+    {
+      "Slug": "gpt-6-sol",
+      "Name": "GPT-6 Sol",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gpt-5.6-sol",
+      "Name": "GPT-5.6 Sol",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gpt-5.6-terra",
+      "Name": "GPT-5.6 Terra",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gpt-5.6-luna",
+      "Name": "GPT-5.6 Luna",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gpt-5.5",
+      "Name": "GPT-5.5",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gpt-5.4-mini",
+      "Name": "GPT-5.4 Mini",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gpt-5.3-codex-spark",
+      "Name": "GPT-5.3 Codex Spark",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-4-carbon",
+      "Name": "Gemini 4 Carbon",
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-4-argon",
+      "Name": "Gemini 4 Argon",
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-3.8-flash",
+      "Name": "Gemini 3.8 Flash",
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-3.8-flash-high",
+      "Name": "Gemini 3.8 Flash (High)",
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-3.8-flash-medium",
+      "Name": "Gemini 3.8 Flash (Medium)",
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-3.8-flash-low",
+      "Name": "Gemini 3.8 Flash (Low)",
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-3.7-flash-high",
+      "Name": "Gemini 3.7 Flash (High)",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-3.7-flash-medium",
+      "Name": "Gemini 3.7 Flash (Medium)",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-3.7-flash-low",
+      "Name": "Gemini 3.7 Flash (Low)",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-3.6-flash-high",
+      "Name": "Gemini 3.6 Flash (High)",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-3.6-flash-medium",
+      "Name": "Gemini 3.6 Flash (Medium)",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-3.6-flash-low",
+      "Name": "Gemini 3.6 Flash (Low)",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-pro-agent",
+      "Name": "Gemini 3.1 Pro (High)",
+      "Legacy": true,
+      "Efforts": null
+    },
+    {
+      "Slug": "gemini-3.1-pro-low",
+      "Name": "Gemini 3.1 Pro (Low)",
+      "Legacy": true,
+      "Efforts": null
+    }
+  ],
+  "DefaultClaude": "claude-opus-5-5",
+  "Codex": [
+    {
+      "Slug": "gpt-6.3-astra",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent"
+      ],
+      "DefaultEffort": "low"
+    },
+    {
+      "Slug": "gpt-6.2-sol",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "DefaultEffort": "low"
+    },
+    {
+      "Slug": "gpt-6.2-astra",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "DefaultEffort": "low"
+    },
+    {
+      "Slug": "gpt-6-astra",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "DefaultEffort": "low"
+    },
+    {
+      "Slug": "gpt-6.1-sol",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "DefaultEffort": "low"
+    },
+    {
+      "Slug": "gpt-6.1-terra",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "DefaultEffort": "low"
+    },
+    {
+      "Slug": "gpt-6-sol",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "DefaultEffort": "medium"
+    },
+    {
+      "Slug": "gpt-6-luna",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "DefaultEffort": "medium"
+    },
+    {
+      "Slug": "gpt-5.6-sol",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "DefaultEffort": "low"
+    },
+    {
+      "Slug": "gpt-5.6-terra",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "DefaultEffort": "medium"
+    },
+    {
+      "Slug": "gpt-5.6-luna",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "DefaultEffort": "medium"
+    },
+    {
+      "Slug": "gpt-daybreak-blue-latest",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "DefaultEffort": "low"
+    },
+    {
+      "Slug": "gpt-daybreak-red-latest",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "DefaultEffort": "medium"
+    },
+    {
+      "Slug": "gpt-5.5",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "DefaultEffort": "medium"
+    },
+    {
+      "Slug": "codex-auto-review",
+      "Efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "DefaultEffort": "medium"
+    }
+  ]
+}

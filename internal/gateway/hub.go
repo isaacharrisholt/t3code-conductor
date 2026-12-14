@@ -50,9 +50,10 @@ type Hub struct {
 	swept     chan struct{}
 	sweptOnce sync.Once
 
-	mu       sync.Mutex
-	projects map[string]conductor.Project
-	sections map[string]conductor.Section // by workspace id; a workspace is in one at most
+	mu        sync.Mutex
+	catalogue *modelCatalogue
+	projects  map[string]conductor.Project
+	sections  map[string]conductor.Section // by workspace id; a workspace is in one at most
 	// Conductor's Pinned section, which T3's pins file workspaces in. Its workspace list is
 	// not kept up to date: sections is.
 	pinnedSection conductor.Section
@@ -137,6 +138,7 @@ func (s *subscriber) take() (items []any, resync bool) {
 func NewHub(cfg config.Config, api *conductor.Client, store *Store, log *slog.Logger) *Hub {
 	return &Hub{
 		cfg: cfg, api: api, store: store, log: log, now: time.Now,
+		catalogue:         initialCatalogue,
 		wake:              make(chan struct{}, 1),
 		swept:             make(chan struct{}),
 		configChanged:     func() {},
@@ -232,7 +234,7 @@ func (h *Hub) publishLocked() {
 
 	projects := map[string]published[t3.Project]{}
 	for id, p := range h.projects {
-		projects[id] = publish(projectOf(p, epoch))
+		projects[id] = publish(projectOf(p, epoch, h.catalogue.defaultSelection))
 	}
 	for id, p := range projects {
 		if old, ok := h.shellProjects[id]; !ok || !bytes.Equal(old.json, p.json) {
@@ -252,6 +254,7 @@ func (h *Hub) publishLocked() {
 		if !h.visibleLocked(th) {
 			continue
 		}
+		th.model = h.catalogue.sessionModel(th.Session.Model)
 		th.VisitedAt = visits[id]
 		th.Pinned = h.sections[th.Workspace.ID].Kind == pinnedKind
 		th.PinOrderKey = pinOrder[id]

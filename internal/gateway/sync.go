@@ -35,6 +35,9 @@ const (
 // Run polls Conductor until ctx ends. Sweeps and fast polls run on loops of their own, so a
 // long sweep never holds up the replies of a running turn. A rate limit pauses both.
 func (h *Hub) Run(ctx context.Context) {
+	if h.api.BaseURL == conductor.DefaultBaseURL {
+		go h.refreshModels(ctx)
+	}
 	go h.sweepLoop(ctx)
 	h.fastLoop(ctx)
 }

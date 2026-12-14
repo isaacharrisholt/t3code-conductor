@@ -465,13 +465,8 @@ func (h *Hub) Launch(ctx context.Context, payload json.RawMessage) (any, error) 
 	if messageID == "" {
 		messageID = newUUID()
 	}
-	choice := modelChoice(in.ModelSelection)
-	if choice.Model == "" {
-		choice.Model = defaultModel
-		choice.Agent = agentForModel(defaultModel).Name
-	}
-
 	h.mu.Lock()
+	catalogue := h.catalogue
 	_, knownProject := h.projects[in.ProjectID]
 	h.mu.Unlock()
 	if !knownProject {
@@ -486,6 +481,10 @@ func (h *Hub) Launch(ctx context.Context, payload json.RawMessage) (any, error) 
 	}
 	h.mu.Unlock()
 
+	choice, err := catalogue.modelChoice(in.ModelSelection)
+	if err != nil {
+		return nil, refuse(err.Error())
+	}
 	var workspace conductor.Workspace
 	if workspaceID, ok := workspaceIDOf(in.WorkspaceStrategy.WorktreePath); ok && in.WorkspaceStrategy.Type == "existing_worktree" {
 		h.mu.Lock()

@@ -102,6 +102,7 @@ type Model struct {
 	Name         string            `json:"name"`
 	IsCustom     bool              `json:"isCustom"`
 	IsDefault    bool              `json:"isDefault,omitempty"`
+	IsLegacy     bool              `json:"isLegacy,omitempty"`
 	Capabilities ModelCapabilities `json:"capabilities"`
 }
 

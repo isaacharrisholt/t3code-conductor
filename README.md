@@ -117,6 +117,24 @@ the last workspace used, reopening it if it was archived. Branches come from `gi
 picker needs read access to the repository. When an HTTPS remote refuses, the server tries
 the same repository over SSH.
 
+## Models
+
+The picker uses T3 Code's model names and controls for Claude, Codex, Cursor and Antigravity.
+When Conductor offers two context sizes for a Claude model, choose the size under **Context
+Window**. Existing threads keep their original size. Favourites, hidden models and model order
+apply to the model across both sizes.
+
+The gateway starts with a bundled catalogue and checks [Conductor's public API
+description](https://api.conductor.build/v0/openapi.json) at startup and hourly. It uses
+[T3 Code's manifest](https://raw.githubusercontent.com/pingdotgg/t3code/main/apps/server/src/provider/model-manifest.json)
+and [Codex's model data](https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json)
+for names, defaults and supported options. These public requests use no account credentials.
+If a source fails, the gateway keeps its last good data and retries after five minutes.
+Connected clients receive updates automatically.
+
+Conductor publishes the models its API accepts. Your account still needs access to the model
+you choose, including a Gemini API key for Antigravity. Muse has no public model list.
+
 ## What works
 
 - Threads, history (prompts, answers, reasoning, commands, file edits, other tools) and live turns,
@@ -128,7 +146,7 @@ the same repository over SSH.
 - Images and files attached to messages, including a new thread's first one. The server holds an
   upload until its message is sent, then hands it to Conductor, which puts it in the workspace
   for the agent. Unsent uploads are dropped after a week.
-- New threads in a new or existing workspace, on any Conductor model, with effort and fast mode.
+- New threads in a new or existing workspace, with effort and fast mode where supported.
   While Conductor prepares a new workspace, the thread shows its setup.
 - Settling and unsettling, renaming, read state.
 - Pins. A workspace in Conductor's Pinned section shows its threads pinned, and pinning a thread
@@ -170,6 +188,11 @@ of. A subscription it does not know stays silent rather than failing, and the se
 method it does not serve, once per run.
 
 ## Development
+
+To update the bundled fallback from the public sources, run
+`mise exec -- go generate ./internal/gateway`. The model lists in Conductor's OpenAPI document
+are in the description of session creation. If that format changes, check the gateway log for
+refresh failures. Runs against the fake use the bundled catalogue and skip the public requests.
 
 ```sh
 mise exec -- go test ./...
