@@ -637,7 +637,7 @@ func TestLaunchingAThread(t *testing.T) {
 		t.Fatalf("threadId = %v", inWorkspace["threadId"])
 	}
 	thread := inWorkspace["projection"].(map[string]any)["thread"].(map[string]any)
-	if thread["worktreePath"] != workspacePath("ws-1") || thread["providerInstanceId"] != "conductor-codex" {
+	if thread["worktreePath"] != workspacePath("ws-1") || thread["providerInstanceId"] != "codex" {
 		t.Fatalf("thread = %s", mustJSON(thread))
 	}
 

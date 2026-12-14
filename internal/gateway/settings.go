@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
+
+	"github.com/isaacharrisholt/t3code-conductor/internal/catalogue"
 )
 
 // Settings that change how T3 Code's own server behaves: its providers, worktrees, background
@@ -39,12 +42,22 @@ type modelPreference struct {
 	ModelOrder   []string `json:"modelOrder"`
 }
 
-// Older clients saved Conductor's raw ids. When two context sizes become
-// one model, keep the first occurrence in the user's order.
+// Clients can still have the old gateway instance ids in saved drafts and
+// preferences. Leave unrelated instances alone.
+func canonicalProvider(id string) string {
+	for _, p := range catalogue.Providers {
+		if id == "conductor-"+p.Name {
+			return p.Driver
+		}
+	}
+	return id
+}
+
 func (r modelRef) canonical() modelRef {
 	if r.Provider == "conductor-claude" && r.Model != "" {
 		r.Model = claudeSlug(r.Model)
 	}
+	r.Provider = canonicalProvider(r.Provider)
 	return r
 }
 
@@ -57,6 +70,46 @@ func canonicalModels(provider string, ids []string) []string {
 		}
 	}
 	return out
+}
+
+// Environment and project settings both store model selections. Preserve
+// options and fields introduced by newer clients when migrating them.
+func migrateModelSelections(settings map[string]any) {
+	for key, value := range settings {
+		if !strings.HasSuffix(key, "ModelSelection") {
+			continue
+		}
+		sel, _ := value.(map[string]any)
+		id, _ := sel["instanceId"].(string)
+		slug, _ := sel["model"].(string)
+		ref := modelRef{id, slug}.canonical()
+		if ref.Provider == id {
+			continue
+		}
+		sel["instanceId"] = ref.Provider
+		if slug == ref.Model {
+			continue
+		}
+		sel["model"] = ref.Model
+		m := initialCatalogue.lookup(slug)
+		if m == nil || m.contextWindow(slug) == "" {
+			continue
+		}
+		window := m.contextWindow(slug)
+		if options, ok := sel["options"].(map[string]any); ok {
+			options["contextWindow"] = window
+		} else {
+			options, _ := sel["options"].([]any)
+			sel["options"] = append(options, map[string]any{"id": "contextWindow", "value": window})
+		}
+	}
+	instances, _ := settings["providerInstances"].(map[string]any)
+	for id, override := range instances {
+		if canonical := canonicalProvider(id); id != canonical {
+			instances[canonical] = override
+			delete(instances, id)
+		}
+	}
 }
 
 // applySettingsPatch applies a T3 settings patch, as T3's applyServerSettingsPatch does
@@ -137,6 +190,17 @@ func applySettingsPatch(current map[string]any, patch map[string]any) (map[strin
 	if !havePreferences && migrate.ProviderModelPreferences != nil {
 		preferences, havePreferences = migrate.ProviderModelPreferences, true
 	}
+	// A client may have copied its local preferences here before the user
+	// customised Conductor. Keep the gateway order first and merge both lists.
+	for provider, p := range preferences {
+		if id := canonicalProvider(provider); id != provider {
+			other := preferences[id]
+			p.HiddenModels = append(canonicalModels(provider, p.HiddenModels), other.HiddenModels...)
+			p.ModelOrder = append(canonicalModels(provider, p.ModelOrder), other.ModelOrder...)
+			preferences[id] = p
+			delete(preferences, provider)
+		}
+	}
 	for provider, p := range preferences {
 		p.HiddenModels = canonicalModels(provider, p.HiddenModels)
 		p.ModelOrder = canonicalModels(provider, p.ModelOrder)
@@ -172,9 +236,10 @@ func applySettingsPatch(current map[string]any, patch map[string]any) (map[strin
 		preferences[change.Provider] = normalisePreference(p)
 	}
 	if orderChange != nil {
-		p := preferences[orderChange.Provider]
+		id := canonicalProvider(orderChange.Provider)
+		p := preferences[id]
 		p.ModelOrder = canonicalModels(orderChange.Provider, orderChange.ModelOrder)
-		preferences[orderChange.Provider] = normalisePreference(p)
+		preferences[id] = normalisePreference(p)
 	}
 
 	rest := map[string]any{}
@@ -195,6 +260,12 @@ func applySettingsPatch(current map[string]any, patch map[string]any) (map[strin
 	}
 	if overrides, ok := patch["projectSettingsOverrides"].(map[string]any); ok {
 		next["projectSettingsOverrides"] = mergeProjectOverrides(next["projectSettingsOverrides"], overrides)
+	}
+	migrateModelSelections(next)
+	projects, _ := next["projectSettingsOverrides"].(map[string]any)
+	for _, entry := range projects {
+		fields, _ := entry.(map[string]any)
+		migrateModelSelections(fields)
 	}
 	return next, nil
 }

@@ -134,7 +134,7 @@ func buildCatalogue(s catalogue.Sources) *modelCatalogue {
 		def = c.models[claudeSlug(s.Conductor["claude"].Models[0])]
 	}
 	def.IsDefault = true
-	c.defaultSelection = t3.ModelSelection{InstanceID: def.agent.InstanceID, Model: def.Slug}
+	c.defaultSelection = t3.ModelSelection{InstanceID: def.agent.Driver, Model: def.Slug}
 	return c
 }
 
@@ -211,7 +211,7 @@ func (c *modelCatalogue) providers(checkedAt string, connected bool, problem str
 	out := make([]t3.Provider, 0, len(catalogue.Providers))
 	for _, a := range catalogue.Providers {
 		p := t3.Provider{
-			InstanceID:            a.InstanceID,
+			InstanceID:            a.Driver,
 			Driver:                a.Driver,
 			DisplayName:           "Conductor " + a.Label,
 			Enabled:               true,
@@ -240,7 +240,7 @@ func (c *modelCatalogue) providers(checkedAt string, connected bool, problem str
 func providerInstanceSettings() map[string]any {
 	out := map[string]any{}
 	for _, a := range catalogue.Providers {
-		out[a.InstanceID] = map[string]any{"driver": a.Driver, "enabled": true, "displayName": "Conductor " + a.Label}
+		out[a.Driver] = map[string]any{"driver": a.Driver, "enabled": true, "displayName": "Conductor " + a.Label}
 	}
 	return out
 }

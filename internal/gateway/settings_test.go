@@ -11,17 +11,17 @@ func TestSettingsPatches(t *testing.T) {
 		want  string // the keys this test checks, as JSON
 	}{
 		{`{"setModelFavorites":[{"provider":"conductor-claude","model":"opus-5-5-1m","favorite":true},{"provider":"conductor-codex","model":"gpt-6-sol","favorite":true}]}`,
-			`{"favorites":[{"model":"claude-opus-5-5","provider":"conductor-claude"},{"model":"gpt-6-sol","provider":"conductor-codex"}]}`},
+			`{"favorites":[{"model":"claude-opus-5-5","provider":"claudeAgent"},{"model":"gpt-6-sol","provider":"codex"}]}`},
 		{`{"setModelFavorites":[{"provider":"conductor-claude","model":"opus-5-5-1m","favorite":false}]}`,
-			`{"favorites":[{"model":"gpt-6-sol","provider":"conductor-codex"}]}`},
+			`{"favorites":[{"model":"gpt-6-sol","provider":"codex"}]}`},
 		{`{"setModelsHidden":[{"provider":"conductor-cursor","model":"auto","hidden":true}],"setProviderModelOrder":{"provider":"conductor-codex","modelOrder":["gpt-6-sol","gpt-6-luna"]}}`,
-			`{"providerModelPreferences":{"conductor-codex":{"hiddenModels":[],"modelOrder":["gpt-6-sol","gpt-6-luna"]},"conductor-cursor":{"hiddenModels":["auto"],"modelOrder":[]}}}`},
+			`{"providerModelPreferences":{"codex":{"hiddenModels":[],"modelOrder":["gpt-6-sol","gpt-6-luna"]},"cursor":{"hiddenModels":["auto"],"modelOrder":[]}}}`},
 		// Plain preferences merge into what is kept.
 		{`{"sidebarProjectGroupingMode":"separate","threadDetailsItems":{"usage":true}}`, `{"sidebarProjectGroupingMode":"separate","threadDetailsItems":{"usage":true}}`},
 		{`{"threadDetailsItems":{"files":false}}`, `{"threadDetailsItems":{"files":false,"usage":true}}`},
 		// Migration only fills favourites that were never set.
-		{`{"migrateModelPreferences":{"favorites":[{"provider":"conductor-claude","model":"fable-5-2"}]}}`,
-			`{"favorites":[{"model":"gpt-6-sol","provider":"conductor-codex"}]}`},
+		{`{"migrateModelPreferences":{"favorites":[{"provider":"claudeAgent","model":"fable-5-2"}]}}`,
+			`{"favorites":[{"model":"gpt-6-sol","provider":"codex"}]}`},
 	}
 	settings := map[string]any{}
 	for _, step := range steps {
@@ -61,7 +61,7 @@ func TestSettingsOverRPC(t *testing.T) {
 	}
 	update := config.until(func(v map[string]any) bool { return v["type"] == "settingsUpdated" })
 	favorites := update["payload"].(map[string]any)["settings"].(map[string]any)["favorites"]
-	if mustJSON(favorites) != `[{"model":"claude-opus-5-5","provider":"conductor-claude"}]` {
+	if mustJSON(favorites) != `[{"model":"claude-opus-5-5","provider":"claudeAgent"}]` {
 		t.Fatalf("favourites = %s", mustJSON(favorites))
 	}
 	if got := c.call("server.getSettings", map[string]any{})["value"].(map[string]any)["favorites"]; mustJSON(got) != mustJSON(favorites) {
@@ -91,10 +91,69 @@ func TestReopenWithOldModelIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	settings := reopened.Settings()
-	if got := mustJSON(settings["favorites"]); got != `[{"model":"claude-opus-4-8","provider":"conductor-claude"}]` {
+	if got := mustJSON(settings["favorites"]); got != `[{"model":"claude-opus-4-8","provider":"claudeAgent"}]` {
 		t.Fatal(got)
 	}
-	if got := mustJSON(settings["providerModelPreferences"]); got != `{"conductor-claude":{"hiddenModels":["claude-sonnet-4-6"],"modelOrder":["claude-opus-4-8","claude-fable-5-2"]}}` {
+	if got := mustJSON(settings["providerModelPreferences"]); got != `{"claudeAgent":{"hiddenModels":["claude-sonnet-4-6"],"modelOrder":["claude-opus-4-8","claude-fable-5-2"]}}` {
 		t.Fatal(got)
 	}
+}
+
+func TestSharedPickerAfterProviderMigration(t *testing.T) {
+	e := newEnv(t)
+	// T3 copies preferences from the local environment before the user
+	// configures the gateway. Both versions can therefore be present.
+	var old map[string]any
+	if err := json.Unmarshal([]byte(`{
+		"defaultModelSelection":{"instanceId":"conductor-codex","model":"gpt-6.3-astra","options":[{"id":"reasoningEffort","value":"high"}]},
+		"favorites":[{"provider":"codex","model":"gpt-6.3-astra"},{"provider":"conductor-codex","model":"gpt-6.3-astra"}],
+		"providerModelPreferences":{
+			"codex":{"hiddenModels":["a"],"modelOrder":["a","b"]},
+			"conductor-codex":{"hiddenModels":["b"],"modelOrder":["b","c"]}
+		},
+		"projectSettingsOverrides":{"p":{
+			"defaultModelSelection":{"instanceId":"conductor-claude","model":"sonnet-4-6-1m"},
+			"providerInstances":{"conductor-cursor":{"enabled":false}}
+		}}
+	}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := applySettingsPatch(old, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mustJSON(migrated["favorites"]); got != `[{"model":"gpt-6.3-astra","provider":"codex"}]` {
+		t.Fatal(got)
+	}
+	if got := mustJSON(migrated["providerModelPreferences"]); got != `{"codex":{"hiddenModels":["b","a"],"modelOrder":["b","c","a"]}}` {
+		t.Fatal(got)
+	}
+	if got := mustJSON(migrated["projectSettingsOverrides"]); got != `{"p":{"defaultModelSelection":{"instanceId":"claudeAgent","model":"claude-sonnet-4-6","options":[{"id":"contextWindow","value":"1m"}]},"providerInstances":{"cursor":{"enabled":false}}}}` {
+		t.Fatal(got)
+	}
+	if _, err := e.hub.store.UpdateSettings(func(_ map[string]any) (map[string]any, error) { return migrated, nil }); err != nil {
+		t.Fatal(err)
+	}
+	client := e.connect()
+	cfg := client.call("server.getConfig", map[string]any{})["value"].(map[string]any)
+	settings := cfg["settings"].(map[string]any)
+	selection := settings["defaultModelSelection"].(map[string]any)
+	if got := mustJSON(selection); got != `{"instanceId":"codex","model":"gpt-6.3-astra","options":[{"id":"reasoningEffort","value":"high"}]}` {
+		t.Fatal(got)
+	}
+	// The shared picker looks up the local instance id on every environment,
+	// then checks its driver and model slug.
+	instances := settings["providerInstances"].(map[string]any)
+	for _, value := range cfg["providers"].([]any) {
+		p := value.(map[string]any)
+		if p["instanceId"] != "codex" || p["driver"] != "codex" || p["enabled"] != true || instances["codex"].(map[string]any)["enabled"] != true {
+			continue
+		}
+		for _, model := range p["models"].([]any) {
+			if model.(map[string]any)["slug"] == selection["model"] {
+				return
+			}
+		}
+	}
+	t.Fatal("shared Codex selection unavailable")
 }

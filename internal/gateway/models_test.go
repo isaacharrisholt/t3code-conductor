@@ -42,7 +42,7 @@ func TestCatalogueRefreshAndLaunch(t *testing.T) {
 	if len(matches) != 1 || !matches[0].IsDefault || matches[0].Name != "Claude Opus 9.2" {
 		t.Fatalf("updated picker = %+v", matches)
 	}
-	sel := map[string]any{"instanceId": "conductor-claude", "model": s.DefaultClaude, "options": []any{
+	sel := map[string]any{"instanceId": "claudeAgent", "model": s.DefaultClaude, "options": []any{
 		map[string]any{"id": "effort", "value": "max"}, map[string]any{"id": "fastMode", "value": true}, map[string]any{"id": "contextWindow", "value": "1m"},
 	}}
 	exit := client.call("orchestration.launchThread", map[string]any{

@@ -24,16 +24,17 @@ const (
 	codexURL    = "https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json"
 )
 
-// Each Conductor agent has its own instance on T3's matching built-in driver.
+// T3's shared picker matches the instance id as well as the model slug.
+// Each environment has its own namespace, so use the driver's default id.
 type Provider struct {
-	Name, InstanceID, Driver, Label string
+	Name, Driver, Label string
 }
 
 var Providers = []Provider{
-	{"claude", "conductor-claude", "claudeAgent", "Claude"},
-	{"codex", "conductor-codex", "codex", "Codex"},
-	{"cursor", "conductor-cursor", "cursor", "Cursor"},
-	{"antigravity", "conductor-antigravity", "antigravity", "Antigravity"},
+	{"claude", "claudeAgent", "Claude"},
+	{"codex", "codex", "Codex"},
+	{"cursor", "cursor", "Cursor"},
+	{"antigravity", "antigravity", "Antigravity"},
 }
 
 type Sources struct {

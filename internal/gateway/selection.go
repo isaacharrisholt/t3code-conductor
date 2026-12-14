@@ -22,6 +22,20 @@ func (c *modelCatalogue) lookup(id string) *model {
 	return nil
 }
 
+// Only Claude models available in both sizes need an explicit context option.
+func (m *model) contextWindow(id string) string {
+	if m.id == "" || m.longID == "" {
+		return ""
+	}
+	switch id {
+	case m.longID:
+		return "1m"
+	case m.id:
+		return "200k"
+	}
+	return ""
+}
+
 // Apply the same defaults T3 displays even when a client sends only the slug.
 // Conductor would otherwise choose high effort for both Claude and Codex.
 func (c *modelCatalogue) modelChoice(sel t3.ModelSelection) (conductor.ModelChoice, error) {
@@ -43,11 +57,8 @@ func (c *modelCatalogue) modelChoice(sel t3.ModelSelection) (conductor.ModelChoi
 	}
 	if m.agent.Name == "claude" {
 		values["effort"] = firstNonEmpty(values["effort"], values["reasoningEffort"])
-		if sel.Model != m.Slug && m.id != "" && m.longID != "" {
-			values["contextWindow"] = "200k"
-			if sel.Model == m.longID {
-				values["contextWindow"] = "1m"
-			}
+		if window := m.contextWindow(sel.Model); window != "" {
+			values["contextWindow"] = window
 		}
 	}
 	if m.agent.Name == "codex" && values["serviceTier"] == "" && values["fastMode"] == "true" {
@@ -116,7 +127,7 @@ func (c *modelCatalogue) sessionModel(id string) *model {
 }
 
 func (m *model) selection(s conductor.Session) t3.ModelSelection {
-	sel := t3.ModelSelection{InstanceID: m.agent.InstanceID, Model: m.Slug}
+	sel := t3.ModelSelection{InstanceID: m.agent.Driver, Model: m.Slug}
 	add := func(id string, value any) {
 		raw, _ := json.Marshal(value)
 		sel.Options = append(sel.Options, t3.OptionSelection{ID: id, Value: raw})
@@ -138,12 +149,8 @@ func (m *model) selection(s conductor.Session) t3.ModelSelection {
 			add("fastMode", true)
 		}
 	}
-	if m.id != "" && m.longID != "" {
-		if s.Model == m.longID {
-			add("contextWindow", "1m")
-		} else {
-			add("contextWindow", "200k")
-		}
+	if window := m.contextWindow(s.Model); window != "" {
+		add("contextWindow", window)
 	}
 	return sel
 }
