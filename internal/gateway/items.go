@@ -305,12 +305,14 @@ func utf8Start(b byte) bool { return b&0xC0 != 0x80 }
 
 // projectOf is a Conductor project as a T3 project. Its repository identity matches the one
 // T3 derives for a local checkout of the same remote, so clients group the two together.
-func projectOf(p conductor.Project, createdAt string, selection t3.ModelSelection) t3.Project {
+func projectOf(p conductor.Project, createdAt string) t3.Project {
 	project := t3.Project{
-		ID:                    p.ID,
-		Title:                 p.Name,
-		WorkspaceRoot:         projectRoot(p.ID),
-		DefaultModelSelection: &selection,
+		ID:            p.ID,
+		Title:         p.Name,
+		WorkspaceRoot: projectRoot(p.ID),
+		// T3 treats this legacy field as a project override. The environment
+		// default and any explicit overrides already live in settings.
+		DefaultModelSelection: nil,
 		DefaultThreadEnvMode:  "worktree",
 		Scripts:               []any{},
 		CreatedAt:             createdAt,

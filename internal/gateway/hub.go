@@ -234,7 +234,7 @@ func (h *Hub) publishLocked() {
 
 	projects := map[string]published[t3.Project]{}
 	for id, p := range h.projects {
-		projects[id] = publish(projectOf(p, epoch, h.catalogue.defaultSelection))
+		projects[id] = publish(projectOf(p, epoch))
 	}
 	for id, p := range projects {
 		if old, ok := h.shellProjects[id]; !ok || !bytes.Equal(old.json, p.json) {

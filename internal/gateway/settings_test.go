@@ -75,6 +75,39 @@ func TestSettingsOverRPC(t *testing.T) {
 	}
 }
 
+func TestSharedDefaultReplacesOptionsAndIsInheritedByProjects(t *testing.T) {
+	c := newEnv(t).connect()
+	save := func(selection map[string]any) {
+		t.Helper()
+		exit := c.call("server.updateSettings", map[string]any{"patch": map[string]any{"defaultModelSelection": selection}})
+		if exit["_tag"] != "Success" {
+			t.Fatal(mustJSON(exit))
+		}
+		got := c.call("server.getConfig", map[string]any{})["value"].(map[string]any)["settings"].(map[string]any)["defaultModelSelection"]
+		if mustJSON(got) != mustJSON(selection) {
+			t.Errorf("shared default = %s, want %s", mustJSON(got), mustJSON(selection))
+		}
+	}
+	// Re-picking even the same model from Mixed sends a complete selection
+	// without options. Any leftover options keep the shared picker mixed.
+	save(map[string]any{"instanceId": "codex", "model": "gpt-6.3-astra", "options": []any{
+		map[string]any{"id": "reasoningEffort", "value": "high"},
+		map[string]any{"id": "serviceTier", "value": "default"},
+	}})
+	save(map[string]any{"instanceId": "codex", "model": "gpt-6.3-astra"})
+	// A shared effort edit may also carry options only a native provider uses.
+	save(map[string]any{"instanceId": "codex", "model": "gpt-6.3-astra", "options": []any{
+		map[string]any{"id": "reasoningEffort", "value": "high"},
+		map[string]any{"id": "cyberAccessProgram", "value": "standard"},
+	}})
+	snapshot := c.subscribe("orchestration.subscribeShell", map[string]any{}).next()["snapshot"].(map[string]any)
+	for _, row := range snapshot["projects"].([]any) {
+		if override := row.(map[string]any)["defaultModelSelection"]; override != nil {
+			t.Errorf("project overrides the shared choice with %s", mustJSON(override))
+		}
+	}
+}
+
 func TestReopenWithOldModelIDs(t *testing.T) {
 	store := newEnv(t).hub.store
 	_, err := store.UpdateSettings(func(_ map[string]any) (map[string]any, error) {

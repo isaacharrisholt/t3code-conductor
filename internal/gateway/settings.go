@@ -242,13 +242,19 @@ func applySettingsPatch(current map[string]any, patch map[string]any) (map[strin
 		preferences[id] = normalisePreference(p)
 	}
 
-	rest := map[string]any{}
+	next := cloneJSON(current)
 	for k, v := range patch {
-		if !slices.Contains(modelPreferenceOperations, k) && k != "favorites" && k != "providerModelPreferences" && k != "projectSettingsOverrides" {
-			rest[k] = v
+		if slices.Contains(modelPreferenceOperations, k) || k == "favorites" || k == "providerModelPreferences" || k == "projectSettingsOverrides" {
+			continue
+		}
+		// T3 sends a complete model selection, even when re-picking a shared
+		// default without options. Only text generation accepts partial updates.
+		if strings.HasSuffix(k, "ModelSelection") && k != "textGenerationModelSelection" {
+			next[k] = v
+		} else {
+			next[k] = deepMerge(next[k], v)
 		}
 	}
-	next := deepMerge(cloneJSON(current), rest).(map[string]any)
 	if haveFavorites {
 		if favorites == nil {
 			favorites = []modelRef{}
